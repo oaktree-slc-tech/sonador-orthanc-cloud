@@ -2,7 +2,7 @@ import abc, logging, datetime
 from typing import Union, Sequence
 from collections import OrderedDict
 
-from sqlalchemy import Column, ForeignKey, Integer as SqlInteger, String as SqlString, \
+from sqlalchemy import Column, ForeignKey, Index, Integer as SqlInteger, String as SqlString, \
 	DateTime as SqlDateTime, Boolean as SqlBoolean, select
 from sqlalchemy.dialects.postgresql import JSONB, ARRAY
 from sqlalchemy_json import mutable_json_type
@@ -292,6 +292,7 @@ class CachePatient(CacheAclResourceMixin, CacheResourceMixin, DbBase):
 
 class CacheStudy(CacheAclResourceMixin, CacheResourceMixin, DbBase):
 	__tablename__ = 'sonador_cache_study'
+	__table_args__ = (Index('ix_sonador_cache_study_parent_id', 'parent_id'), { 'extend_existing': True })
 
 	ts = Column(SqlDateTime(), nullable=True)
 	modalities = Column(ARRAY(SqlString, as_tuple=False, dimensions=None, zero_indexes=False))
@@ -423,6 +424,7 @@ class CacheStudy(CacheAclResourceMixin, CacheResourceMixin, DbBase):
 
 class CacheSeries(CacheAclResourceMixin, CacheResourceMixin, DbBase):
 	__tablename__ = 'sonador_cache_series'
+	__table_args__ = (Index('ix_sonador_cache_series_parent_id', 'parent_id'), { 'extend_existing': True })
 
 	ts = Column(SqlDateTime(), nullable=True)
 	instances = Column(ARRAY(SqlString(64), as_tuple=False, dimensions=None, zero_indexes=False))
@@ -546,6 +548,7 @@ class CacheSeries(CacheAclResourceMixin, CacheResourceMixin, DbBase):
 
 class CacheInstance(CacheResourceMixin, DbBase):
 	__tablename__ = 'sonador_cache_instance'
+	__table_args__ = (Index('ix_sonador_cache_instance_parent_id', 'parent_id'), { 'extend_existing': True })
 
 	ts = Column(SqlDateTime(), nullable=True)
 	series_idx = Column(SqlInteger)

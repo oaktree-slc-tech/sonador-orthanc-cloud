@@ -87,3 +87,5 @@ cd /opt/orthanc/orthanc-sonador
 # Run Alembic migrations
 alembic upgrade head
 ```
+
+Revision `e4b7d1a9c3f5` indexes the `parent_id` columns of the study, series and instance cache tables with `CREATE INDEX CONCURRENTLY`, outside a transaction, so writes continue while the indexes build; each build still waits for transactions already open on its table. If the migration is interrupted, run `alembic upgrade head` again: an invalid index left by the interrupted build is dropped and built again, and valid indexes are kept. If it stops with "exists with an unexpected definition", the named index is not a plain btree index on `parent_id` with the column's collation, the default operator class and the default order; drop or rename it and run the migration again. Run one migration at a time.

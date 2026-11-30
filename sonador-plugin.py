@@ -165,10 +165,10 @@ ORTHANC_SONADOR_MANAGER.register_serverchange_callback(
 
 # Internal Sonador API REST endpoints
 
-# Server Change Events. 2022-0813: the Python plugin API only supports
-# "new" and "stable" change events. These endpoints provider trigger
-# methods for "update" and "delete" events. The endpoints are called via
-# a Lua script that implements the "update" and "delete" handlers.
+# Server Change Events. These endpoints trigger the Sonador "update" and "delete" events for a
+# resource. The Lua script calls the PUT ("update") form. Removals reach the cache through
+# Orthanc's "deleted" change, which the Python plugin receives for every level; the DELETE form
+# remains for triggering a cache removal by hand.
 from sonador_orthanc.web.events import OrthancEventView
 
 orthanc.RegisterRestCallback('/sonador/internal/patient/change/(.*)', OrthancEventView.as_view(

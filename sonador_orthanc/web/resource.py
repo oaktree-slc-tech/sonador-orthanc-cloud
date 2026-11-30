@@ -1,4 +1,5 @@
 import abc, json, posixpath, logging, traceback
+from collections import namedtuple
 import orthanc
 
 import client.apisettings as gcapicodes
@@ -13,6 +14,19 @@ from .base import OrthancBaseView
 
 
 logger = logging.getLogger(__name__)
+
+
+# Identifiers of a resource resolved from the index, copied out of the session that read them
+ResolvedResource = namedtuple('ResolvedResource', ('internalid', 'publicid', 'resourcetype'))
+
+
+def releases_session(method):
+	'''	Mark a resource request method that runs without a database session: the resource is
+		resolved, its identifiers are copied, and the session is closed before the method is called.
+		The method receives `session=None` and a `ResolvedResource`.
+	'''
+	method.releases_session = True
+	return method
 
 
 class SonadorResourceMixin(ResourceBaseMixin):
@@ -79,8 +93,10 @@ class SonadorResourceBaseView(SonadorResourceMixin, OrthancBaseView):
 		# Retrieve URL query parameters from request
 		self.GET = self.request.get('get', {})
 
+	@releases_session
 	def delete_resource(self, session, resource, *args, response=None, **kwargs):
-		'''	Delete resource instance
+		'''	Delete resource instance. Runs after the request's session has been closed: the native
+			delete returns only once the index transaction and every storage removal have finished.
 		'''
 		response = response or {}
 
@@ -99,6 +115,17 @@ class SonadorResourceBaseView(SonadorResourceMixin, OrthancBaseView):
 		response = kwargs.get('response') or {}
 
 		try:
+			if getattr(callable, 'releases_session', False):
+
+				# Return the connection to the pool before the call. Only scalar identifiers leave the
+				# session, so nothing in the call can lazy-load and check a connection out again.
+				with self.sessionmaker() as session:
+					r = self.get_resource(session, *args, **kwargs)
+					r = ResolvedResource(r.internalid, r.publicid, r.resourcetype)
+
+				return self.send_response(
+					json.dumps(callable(None, r, *args, response=response, **kwargs), cls=SonadorJsonEncoder))
+
 			with self.sessionmaker() as session:
 				r = self.get_resource(session, *args, **kwargs)
 				return self.send_response(

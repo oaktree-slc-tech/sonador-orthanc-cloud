@@ -18,11 +18,13 @@ if REPO_ROOT not in sys.path:
 if 'orthanc' not in sys.modules:
 	orthanc = types.ModuleType('orthanc')
 
-	for name in ('LogError', 'LogWarning', 'LogInfo', 'RegisterRestCallback'):
+	for name in ('LogError', 'LogWarning', 'LogInfo', 'RegisterRestCallback', 'RegisterFindCallback'):
 		setattr(orthanc, name, lambda *args, **kwargs: None)
 
 	orthanc.ChangeType = types.SimpleNamespace(
-		STABLE_PATIENT=1, STABLE_STUDY=2, STABLE_SERIES=3, ORTHANC_STARTED=4, ORTHANC_STOPPED=5)
+		STABLE_PATIENT=1, STABLE_STUDY=2, STABLE_SERIES=3, ORTHANC_STARTED=4, ORTHANC_STOPPED=5,
+		DELETED=6, NEW_INSTANCE=7, NEW_PATIENT=8, NEW_SERIES=9, NEW_STUDY=10)
+	orthanc.ResourceType = types.SimpleNamespace(PATIENT=0, STUDY=1, SERIES=2, INSTANCE=3, NONE=4)
 	orthanc.InstanceOrigin = types.SimpleNamespace(DICOM_PROTOCOL=1, REST_API=2)
 
 	sys.modules['orthanc'] = orthanc
