@@ -4,6 +4,9 @@ import logging, json, posixpath, traceback
 from collections import namedtuple
 import orthanc
 
+from sqlalchemy import String, any_, cast, delete as sql_delete, exists as sql_exists, func, select
+from sqlalchemy.dialects.postgresql import ARRAY
+
 from sonador.servers import SonadorServer
 from sonador.imaging.orthanc import ImagingPatient, ImagingStudy, ImagingSeries
 
@@ -361,9 +364,82 @@ def cache_index_logchange(sonador_manager: SonadorServerManager, session, resour
 	))
 
 
+def cache_related_row_deletes(cachemodel, resource):
+	'''	Statements that remove the rows keyed to a cache resource by its UID: private tags, indexed
+		date/time tags, comments, user and group ACL policies, and reviewer worklist items.
+
+		These tables carry no foreign key to the cache tables, so neither the database cascade on
+		`parent_id` nor a bulk delete of the cache row reaches them. The ORM cascades declared on the
+		cache models cover exactly these tables, and no delete listeners are registered on them, so
+		issuing the statements directly replaces `session.delete()` without losing any cleanup.
+	'''
+	statements = [
+		sql_delete(cachemodel.privatetags_resource_model).where(cachemodel.privatetags_resource_model.uid == resource),
+		sql_delete(cachemodel.datetime_resource_model).where(cachemodel.datetime_resource_model.uid == resource),
+	]
+
+	comment_model = getattr(cachemodel, 'comment_model', None)
+	if comment_model is not None:
+		statements.append(sql_delete(comment_model).where(
+			getattr(comment_model, comment_model.resource_foreignkey_attr) == resource))
+
+	for acl_model in (getattr(cachemodel, 'group_acl_model', None), getattr(cachemodel, 'user_acl_model', None)):
+		if acl_model is not None:
+			statements.append(sql_delete(acl_model).where(acl_model.resource == resource))
+
+	worklist_model = getattr(cachemodel, 'worklist_reviewer_model', None)
+	if worklist_model is not None:
+		statements.append(sql_delete(worklist_model).where(worklist_model.resource == resource))
+
+	return statements
+
+
+# Cache model of the children of each level, linked by the child's `parent_id`
+CACHE_CHILD_MODELS = { CachePatient: CacheStudy, CacheStudy: CacheSeries, CacheSeries: CacheInstance }
+
+
+def cache_descendant_tag_deletes(cachemodel, resource):
+	'''	Statements that remove the private-tag and timestamp rows of every descendant of a cache
+		resource, found through the `parent_id` columns. They must run before the resource's row is
+		removed, while the descendants' cache rows still exist.
+
+		The `parent_id` cascade removes the descendants' cache rows but not these UID-keyed rows. They
+		are otherwise removed only by each descendant's own removal, which the admin and ghost-sync
+		paths never issue and a lost change notification skips. A timestamp row left behind survives a
+		later re-index, which updates only the tags the new upload carries.
+
+		Each level collects its UIDs into an array, and the next level and the tag rows are matched
+		against that array, which lets PostgreSQL reach them through the `parent_id` index and the
+		primary keys rather than joining against the whole tag table. The plan is still the planner's
+		choice. The cast keeps `= ANY(...)` an array comparison: PostgreSQL reads
+		`= ANY ((SELECT ...))` as a row-wise subquery.
+	'''
+	statements = []
+	child_model, parents = CACHE_CHILD_MODELS.get(cachemodel), None
+
+	while child_model is not None:
+		in_scope = child_model.parent_id == resource if parents is None else child_model.parent_id == any_(parents)
+		uids = cast(select(func.array_agg(child_model.uid)).where(in_scope).scalar_subquery(), ARRAY(String))
+
+		for tag_model in (child_model.privatetags_resource_model, child_model.datetime_resource_model):
+			statements.append(sql_delete(tag_model).where(tag_model.uid == any_(uids)))
+
+		child_model, parents = CACHE_CHILD_MODELS.get(child_model), uids
+
+	return statements
+
+
 def remove_cache_resource(sonador_manager: SonadorServerManager, sessionmaker, cachemodel, resource, commit=True,
 		log_previously_deleted=True, check_parents=True, **kwargs):
 	'''	Remove a resource instance from the provided cache model
+
+		The cache row and its related rows are removed with one statement per table in a single
+		transaction. Cache rows of descendants are removed by the `parent_id` cascade in the database,
+		and their private-tag and timestamp rows with them; their ACL, comment and worklist rows are
+		removed when Orthanc signals the removal of each descendant. Every statement is idempotent:
+		repeating a notification removes nothing further, provided no row with the same UID has been
+		created in between. Rows are matched by UID only, so a notification that runs after the same
+		resource has been uploaded or indexed again removes the new rows.
 
 		@input sonador_manager (orthanc_sonador.manager.SonadorServerManager): Sonador manager instance
 		@input sessionmaker (sqlalchemy.orm.session.sessionmaker): Sessionmaker instance
@@ -372,83 +448,61 @@ def remove_cache_resource(sonador_manager: SonadorServerManager, sessionmaker, c
 	'''
 	with sessionmaker() as session:
 
-
 		try :
 
 			# Raise an error if no cachemodel provided
 			if cachemodel is None:
-				raise Exception('Unable to remove Sonador resource=%s invalid Resource cache model "%s"' % cachemodel.__name__)
-		
-			# Query cache model instance from the database and attempt to remove
-			c = session.query(cachemodel).filter_by(uid=resource).first()
+				raise Exception('Unable to remove Sonador resource=%s, invalid Resource cache model' % resource)
 
-			# Capture parent linkage BEFORE deletion. After session.delete()/commit the instance
-			# is expired, so `c.parent_id` would no longer be reliably readable when the parent
-			# cleanup below runs.
-			_child_model = type(c) if c else None
-			_parent_id = getattr(c, 'parent_id', None) if c else None
-			_parent_model = getattr(c, 'parent_resource_model', None) if c else None
+			# Descendants' tag rows first, while their cache rows exist: those go with the cascade below
+			for statement in cache_descendant_tag_deletes(cachemodel, resource):
+				session.execute(statement.execution_options(synchronize_session=False))
 
-			if c: session.delete(c)
+			# Studies and series remove a parent left without children: read the parent before the row goes
+			parent_model = getattr(cachemodel, 'parent_resource_model', None) \
+				if check_parents and cachemodel in (CacheStudy, CacheSeries) else None
+			parent_id = None
+
+			if parent_model is not None:
+				cached = session.query(cachemodel.parent_id).filter(cachemodel.uid == resource).first()
+				removed = cached is not None
+				parent_id = cached.parent_id if cached else None
+
+				if removed:
+					session.execute(sql_delete(cachemodel).where(cachemodel.uid == resource)
+						.execution_options(synchronize_session=False))
+
 			else:
+				removed = session.execute(sql_delete(cachemodel).where(cachemodel.uid == resource)
+					.execution_options(synchronize_session=False)).rowcount > 0
 
-				# Notify user that the resource was removed previously
-				if log_previously_deleted:
-					logger.warning('Unable to retrieve resource "%s" from cache table "%s", instance does not exist.'
-						% (resource, cachemodel.__tablename__))
+			# Notify user that the resource was removed previously
+			if not removed and log_previously_deleted:
+				logger.warning('Unable to retrieve resource "%s" from cache table "%s", instance does not exist.'
+					% (resource, cachemodel.__tablename__))
 
-			# Remove private tags instance
-			pc = session.query(cachemodel.privatetags_resource_model).filter_by(uid=resource).first()
-			if pc: session.delete(pc)
+			# Related rows are removed whether or not the cache row was still present
+			for statement in cache_related_row_deletes(cachemodel, resource):
+				session.execute(statement.execution_options(synchronize_session=False))
 
-			# Remove indexed date/time tags
-			for dc in session.query(cachemodel.datetime_resource_model).filter_by(uid=resource):
-				session.delete(dc)
-
-			# Remove comments
-			if hasattr(cachemodel, 'comment_model'):
-				for cmt in session.query(cachemodel.comment_model).filter_by(**{
-						cachemodel.comment_model.resource_foreignkey_attr: resource
-					}):
-					session.delete(cmt)
-
-			# Remove access control lists: group and user models
-			for acl_model in (getattr(cachemodel, 'group_acl_model', None), getattr(cachemodel, 'user_acl_model', None)):
-
-				if acl_model:
-					for acl in session.query(acl_model).filter_by(resource=resource):
-						session.delete(acl)
-
-			# Remove worklists
-			if hasattr(cachemodel, 'worklist_reviewer_model'):
-				for w in session.query(cachemodel.worklist_reviewer_model).filter_by(**{ 'resource': resource }):
-					session.delete(w)			
+			# Check for remaining siblings inside the same transaction, so that the session holds no
+			# connection while the parent is removed below.
+			remove_parent = bool(parent_id) and not session.query(
+				sql_exists().where(cachemodel.parent_id == parent_id)).scalar()
 
 			# Commit changes to database
 			if commit:
 				session.commit()
-				session.flush()
 
-			# Check parent resources after deletion and remove study/patient without any children.
-			# This fixes a bug in the Sonador Resource Cache where studies and patients without any children
-			# become orphaned -- along with any ACL rows attached to them (removed above via this same
-			# function when the parent is deleted). An orphaned parent ACL row keyed by its DICOM/Orthanc
-			# UID silently re-attaches when a resource with the same UID is later re-uploaded, incorrectly
-			# shadowing subsequent authorization decisions for that resource.
-			#
-			# The sibling count MUST filter on the child model's parent_id COLUMN equal to the captured
-			# parent id value. The previous `filter(c.parent_id == c.parent_id)` compared a Python value
-			# to itself -- always True -- so `.filter(True)` counted EVERY row in the table and the
-			# `== 0` guard never held, leaving the parent (and its ACL rows) permanently orphaned.
-			if check_parents and c and isinstance(c, (CacheStudy, CacheSeries)) and _parent_id:
-
-				if session.query(_child_model).filter(_child_model.parent_id == _parent_id).count() == 0:
-					remove_cache_resource(sonador_manager, sessionmaker, _parent_model, _parent_id,
-						check_parents=check_parents, log_previously_deleted=False)
+			# Remove a study or patient left without children. A parent left in the cache keeps its ACL
+			# rows, and those rows re-attach when a resource with the same UID is uploaded again.
+			if remove_parent:
+				remove_cache_resource(sonador_manager, sessionmaker, parent_model, parent_id,
+					check_parents=check_parents, log_previously_deleted=False)
 
 		except Exception as err:
 			logger.error('Unable to remove resource "%s" from cache table "%s". Error:\n%s\nTraceback: %s'
-				% (resource, cachemodel.__tablename__, err, traceback.format_exc()))
+				% (resource, getattr(cachemodel, '__tablename__', None), err, traceback.format_exc()))
 
 
 def remove_cache_serverchange_callback(sonador_manager: SonadorServerManager, sessionmaker, cachemodel, **kwargs):
@@ -473,5 +527,33 @@ def remove_cache_serverchange_callback(sonador_manager: SonadorServerManager, se
 
 			logger.debug('remove DICOM resource (change-type=%s): level=%s resource=%s' % (changeType, level, resource))
 			return remove_cache_resource(sonador_manager, sessionmaker, cachemodel, resource, commit=commit, **kwargs)
+
+	return serverchange_callback
+
+
+def remove_cache_level_serverchange_callback(sonador_manager: SonadorServerManager, sessionmaker, level_cachemodels, **kwargs):
+	'''	Create a server change callback for Orthanc's "deleted" change, which is signalled once for
+		each removed patient, study, series and instance. The cache model is selected from the level
+		of the change, so that each removal is cleaned once, against its own table.
+
+		@input level_cachemodels (dict): cache model keyed by Orthanc resource level
+			(`orthanc.ResourceType`).
+
+		@returns callable with signature:
+			@input changeType: type of server event
+			@input level: DICOM resource level
+			@input resource: UID of the modified resource
+	'''
+	def serverchange_callback(changeType, level, resource, commit=True):
+		'''	Server change callback method
+		'''
+		cachemodel = level_cachemodels.get(level)
+		if cachemodel is None:
+			logger.debug('remove DICOM resource (change-type=%s): no cache model for level=%s resource=%s'
+				% (changeType, level, resource))
+			return
+
+		logger.debug('remove DICOM resource (change-type=%s): level=%s resource=%s' % (changeType, level, resource))
+		return remove_cache_resource(sonador_manager, sessionmaker, cachemodel, resource, commit=commit, **kwargs)
 
 	return serverchange_callback

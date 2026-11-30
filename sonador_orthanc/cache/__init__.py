@@ -173,10 +173,6 @@ def init(orthanc_config, sonador_manager, orthanc_sqlengine, sessionmaker,
 		orthanc_api.SONADOR_RESOURCE_DELETE_PATIENT,
 		sonador_cache_maintenance.remove_cache_serverchange_callback(
 			sonador_manager, sessionmaker, sonador_cachedb.CachePatient))
-	sonador_manager.register_serverchange_callback(
-		orthanc.ChangeType.DELETED,
-		sonador_cache_maintenance.remove_cache_serverchange_callback(
-			sonador_manager, sessionmaker, sonador_cachedb.CachePatient, log_previously_deleted=False))
 
 	# Indexing of study resources
 	sonador_manager.register_serverchange_callback(
@@ -201,10 +197,6 @@ def init(orthanc_config, sonador_manager, orthanc_sqlengine, sessionmaker,
 		orthanc_api.SONADOR_RESOURCE_DELETE_STUDY,
 		sonador_cache_maintenance.remove_cache_serverchange_callback(
 			sonador_manager, sessionmaker, sonador_cachedb.CacheStudy))
-	sonador_manager.register_serverchange_callback(
-		orthanc.ChangeType.DELETED,
-		sonador_cache_maintenance.remove_cache_serverchange_callback(
-			sonador_manager, sessionmaker, sonador_cachedb.CacheStudy, log_previously_deleted=False))
 
 	# Indexing of series resources
 	sonador_manager.register_serverchange_callback(
@@ -229,10 +221,6 @@ def init(orthanc_config, sonador_manager, orthanc_sqlengine, sessionmaker,
 		orthanc_api.SONADOR_RESOURCE_DELETE_SERIES,
 		sonador_cache_maintenance.remove_cache_serverchange_callback(
 			sonador_manager, sessionmaker, sonador_cachedb.CacheSeries))
-	sonador_manager.register_serverchange_callback(
-		orthanc.ChangeType.DELETED,
-		sonador_cache_maintenance.remove_cache_serverchange_callback(
-			sonador_manager, sessionmaker, sonador_cachedb.CacheSeries, log_previously_deleted=False))
 
 	# Indexing of instance resources
 	sonador_manager.register_serverchange_callback(
@@ -241,10 +229,18 @@ def init(orthanc_config, sonador_manager, orthanc_sqlengine, sessionmaker,
 			sonador_manager, sessionmaker, sonador_cache_maintenance.cache_index_instance, link=False,
 			dcm_privatetags=conf_dcm_privatetags.get(IMAGING_SERVER_RESOURCE_IMAGE, []),
 			dcm_datetags=tuple(filter(lambda dmeta: dmeta.resource == IMAGING_SERVER_RESOURCE_SERIES, conf_dcm_datetime_tags['Tags'].values()))))
+
+	# Removal of patients, studies, series and instances. Orthanc signals one "deleted" change for
+	# each removed resource, at its own level, so one handler selects the cache model from the level.
 	sonador_manager.register_serverchange_callback(
 		orthanc.ChangeType.DELETED,
-		sonador_cache_maintenance.remove_cache_serverchange_callback(
-			sonador_manager, sessionmaker, sonador_cachedb.CacheInstance, log_previously_deleted=False))
+		sonador_cache_maintenance.remove_cache_level_serverchange_callback(
+			sonador_manager, sessionmaker, {
+				orthanc.ResourceType.PATIENT: sonador_cachedb.CachePatient,
+				orthanc.ResourceType.STUDY: sonador_cachedb.CacheStudy,
+				orthanc.ResourceType.SERIES: sonador_cachedb.CacheSeries,
+				orthanc.ResourceType.INSTANCE: sonador_cachedb.CacheInstance,
+			}, log_previously_deleted=False))
 
 	# Synchronize patients, studies, series, and instances (startup)
 	sonador_manager.create_scheduled_task(TIMER_10S,
