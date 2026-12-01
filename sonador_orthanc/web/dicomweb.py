@@ -692,6 +692,34 @@ def init_manage_endpoints(orthanc_conf, sonador_manager, OrthancSession):
 		SeriesDICOMManageView.as_view(sonador_manager=sonador_manager, sessionmaker=OrthancSession))
 
 
+def init_index_endpoints(orthanc_conf, sonador_manager, OrthancSession, dcm_privatetags=None, dcm_datetags=None):
+	'''	Initialize DICOMweb index endpoints, which repair the Sonador resource cache for a study or
+		series addressed by its DICOM UID. dcm_privatetags and dcm_datetags are the tag
+		structures passed to the internal /cache/{type}/{orthanc-id}/index endpoints.
+	'''
+	from .index import StudyDICOMIndexView, SeriesDICOMIndexView
+
+	dicomweb_conf = orthanc_conf.get(ORTHANC_CONFIG_SECTION_DICOMWEB, {})
+
+	dicomweb_plugin_root = dicomweb_conf.get('Root')
+	dicomweb_root = dicomweb_conf.get('SonadorDicomWebRoot') or dicomweb_plugin_root
+	if not dicomweb_root:
+		raise ConfigurationError('Unable to initialize DICOMweb index endpoints, invalid DICOMweb configuration. '
+			+ 'No DICOMweb root defined in configuration.')
+
+	index_study_dicomweb_url = posixpath.join(dicomweb_root, r'studies/(\d+(\.\d+)+)/index')
+	orthanc.LogWarning('Enabling DICOMweb extension: study index %s' % index_study_dicomweb_url)
+	orthanc.RegisterRestCallback(index_study_dicomweb_url,
+		StudyDICOMIndexView.as_view(sonador_manager=sonador_manager, sessionmaker=OrthancSession,
+			dcm_privatetags=dcm_privatetags, dcm_datetags=dcm_datetags))
+
+	index_series_dicomweb_url = posixpath.join(dicomweb_root, r'series/(\d+(\.\d+)+)/index')
+	orthanc.LogWarning('Enabling DICOMweb extension: series index %s' % index_series_dicomweb_url)
+	orthanc.RegisterRestCallback(index_series_dicomweb_url,
+		SeriesDICOMIndexView.as_view(sonador_manager=sonador_manager, sessionmaker=OrthancSession,
+			dcm_privatetags=dcm_privatetags, dcm_datetags=dcm_datetags))
+
+
 def init_ext_endpoints(orthanc_conf, sonador_manager, OrthancSession):
 	'''	Initialize DICOMweb extension endpoints
 	'''

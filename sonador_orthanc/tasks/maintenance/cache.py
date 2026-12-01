@@ -326,6 +326,113 @@ def cache_syncdb_index_instances(sonador_manager: SonadorServerManager, sessionm
 			remove_cache_resource(sonador_manager, sessionmaker, CacheInstance, g.uid)
 
 
+def cache_level_tags(resource_type, dcm_privatetags=None, dcm_datetags=None):
+	'''	Private-tag list and date/time tags configured for one resource level, selected the way
+		the internal index endpoint selects them.
+
+		@input resource_type (str): level type, e.g. CacheStudy.type
+		@input dcm_privatetags (dict): configured private tags, keyed by level type
+		@input dcm_datetags (dict): configured date/time tags (the "Tags" mapping)
+
+		@returns tuple: private-tag names (or None), date/time tag keys for the level
+	'''
+	return (dcm_privatetags or {}).get(resource_type), \
+		tuple(filter(lambda dmeta: dmeta.resource == resource_type, (dcm_datetags or {}).get('Tags', {}).values()))
+
+
+def cache_apply_privatetags(session, cachemodel, ci, privatetags):
+	'''	Bring the configured private-tag values in a main cache row into line with the level's
+		private-tag row, which the index has just rewritten from the resource's DICOM instance.
+		The main row's copy comes from the fetch, which merged the private-tag row as it stood
+		before the index.
+
+		@input cachemodel: cache model of the level, e.g. CacheStudy
+		@input ci: main cache row returned by the index
+		@input privatetags (list): private-tag names configured for the level
+	'''
+	if not privatetags:
+		return
+
+	pci = session.query(cachemodel.privatetags_resource_model).filter_by(uid=ci.uid).first()
+	orthanc_data = { k: v for k, v in (ci.orthanc or {}).items() if k not in privatetags }
+	orthanc_data.update(pci.orthanc if pci and pci.orthanc else {})
+	ci.orthanc = orthanc_data
+
+
+def cache_repair_level(session, cachemodel, uid, index_method, dcm_privatetags=None, dcm_datetags=None,
+		preserve_mtime=False, on_step=None):
+	'''	Index one cache row as part of a repair and flush it, so that the next level can link to it.
+
+		@input cachemodel: cache model of the level
+		@input uid (str): Orthanc ID of the resource
+		@input index_method (callable): indexes the row without committing; called with the
+			level's dcm_privatetags and dcm_datetags, returns the cache row
+		@input preserve_mtime (bool): keep the mtime of a row which already exists
+		@input on_step (callable): called with (cachemodel, uid) before the level is indexed
+
+		@returns cache row
+	'''
+	if on_step:
+		on_step(cachemodel, uid)
+
+	privatetags, datetags = cache_level_tags(cachemodel.type, dcm_privatetags, dcm_datetags)
+	existing = session.query(cachemodel.mtime).filter_by(uid=uid).first() if preserve_mtime else None
+
+	ci = index_method(dcm_privatetags=privatetags, dcm_datetags=datetags)
+	if existing is not None:
+		ci.mtime = existing.mtime
+
+	cache_apply_privatetags(session, cachemodel, ci, privatetags)
+	session.flush()
+	return ci
+
+
+def cache_repair_study(sonador_manager: SonadorServerManager, session, study_uid, dcm_privatetags=None, dcm_datetags=None,
+		preserve_study_mtime=False, on_step=None):
+	'''	Re-index a study and its patient, linked, without committing. The patient row is flushed
+		before the study is indexed and the study row before the function returns. The patient
+		row keeps its mtime; the study row keeps its mtime when preserve_study_mtime is set.
+
+		@input study_uid (str): Orthanc ID of the study
+		@input on_step (callable): called with (cachemodel, uid) before each level is indexed
+
+		@returns ImagingStudy: the study as fetched; its series attribute lists the Orthanc IDs
+			of the study's series
+	'''
+	s = orthancserver_get_study(sonador_manager, study_uid)
+
+	cache_repair_level(session, CachePatient, s.patient,
+		lambda **kwargs: cache_index_patient(sonador_manager, session, s.patient, commit=False, **kwargs)[0],
+		dcm_privatetags=dcm_privatetags, dcm_datetags=dcm_datetags, preserve_mtime=True, on_step=on_step)
+
+	cache_repair_level(session, CacheStudy, s.pk,
+		lambda **kwargs: CacheStudy.index(session, s, link=True, commit=False, **kwargs),
+		dcm_privatetags=dcm_privatetags, dcm_datetags=dcm_datetags, preserve_mtime=preserve_study_mtime, on_step=on_step)
+
+	return s
+
+
+def cache_repair_series(sonador_manager: SonadorServerManager, session, series_uid, dcm_privatetags=None, dcm_datetags=None,
+		preserve_mtime=False, on_step=None):
+	'''	Re-index one series, linked, without committing. The study's cache row must already be in
+		the database. The series row keeps its mtime when preserve_mtime is set.
+
+		@input series_uid (str): Orthanc ID of the series
+		@input on_step (callable): called with (cachemodel, uid) before the series is indexed
+
+		@returns ImagingSeries: the series as fetched
+	'''
+	if on_step:
+		on_step(CacheSeries, series_uid)
+
+	sx = orthancserver_get_series(sonador_manager, series_uid)
+	cache_repair_level(session, CacheSeries, sx.pk,
+		lambda **kwargs: CacheSeries.index(session, sx, link=True, commit=False, **kwargs),
+		dcm_privatetags=dcm_privatetags, dcm_datetags=dcm_datetags, preserve_mtime=preserve_mtime)
+
+	return sx
+
+
 def cache_index_serverchange_callback(sonador_manager: SonadorServerManager, sessionmaker, cacheindex_method, **kwargs):
 	'''	Create a server change callback that can be registered to an Orthanc event. 
 		(Special attention needs to be paid to Index entries created using this method 

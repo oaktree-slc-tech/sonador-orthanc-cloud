@@ -516,6 +516,12 @@ class CacheSeries(CacheAclResourceMixin, CacheResourceMixin, DbBase):
 			# Link to parent study
 			ci.parent_id = instance.study
 
+			# Write the series row before any instance row points at it: the query for the next
+			# instance autoflushes the previous instance's update, which the parent_id foreign key
+			# rejects while the series row is only pending.
+			session.add(ci)
+			session.flush()
+
 			# Iterate through slices/instances and link to current series as parent
 			if ci.instances:
 
