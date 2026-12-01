@@ -193,7 +193,7 @@ def orthanc_cache_onstart(changeType, level, resource):
 
 	
 	# Initialize Sonador Resource Cache, retrieve DICOM tag structures
-	CACHE_DICOMTAGS,_, _,CONF_DICOM_DATETIME_TAGS = sonador_cache.init(
+	CACHE_DICOMTAGS,_, CACHE_DICOM_PRIVATETAGS, CONF_DICOM_DATETIME_TAGS = sonador_cache.init(
 		CONF, ORTHANC_SONADOR_MANAGER, ORTHANC_SQLENGINE, OrthancSession,
 		conf_dcm_privatedict=CONF_DICOM_PRIVATEDICT, conf_dcm_privatetags=CONF_DICOM_PRIVATETAGS)
 
@@ -211,6 +211,8 @@ def orthanc_cache_onstart(changeType, level, resource):
 		sonador_dicomweb.init_worklist_endpints(CONF, ORTHANC_SONADOR_MANAGER, OrthancSession)
 		sonador_dicomweb.init_download_endpoints(CONF, ORTHANC_SONADOR_MANAGER, OrthancSession)
 		sonador_dicomweb.init_manage_endpoints(CONF, ORTHANC_SONADOR_MANAGER, OrthancSession)
+		sonador_dicomweb.init_index_endpoints(CONF, ORTHANC_SONADOR_MANAGER, OrthancSession,
+			dcm_privatetags=CACHE_DICOM_PRIVATETAGS, dcm_datetags=CONF_DICOM_DATETIME_TAGS)
 
 
 	# Comments
