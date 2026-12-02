@@ -545,6 +545,10 @@ class StudyReviewerWorklistItemDICOMListView(AdminUserLookupMixin, AdminGroupLoo
 		dweb_studies = session.query(cs, w, w.group, w.user) \
 			.join(w, cs.uid == w.resource)
 
+		# Studies hidden by an open deletion job are left out
+		from ..deferred.hiding import filter_visible
+		dweb_studies = filter_visible(dweb_studies, cs)
+
 		return self.apply_worklist_queryfilter(dweb_studies)
 
 	def get_studylist(self, session, *args, **kwargs):

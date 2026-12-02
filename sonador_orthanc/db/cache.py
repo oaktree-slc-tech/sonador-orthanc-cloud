@@ -30,6 +30,14 @@ class CacheResourceDbPropertiesMixin:
 	stable = Column(SqlBoolean(), nullable=True)
 
 
+class CacheDeletionStateMixin:
+	'''	Projection of the deletion job record on the cache (AR-1 of oak-tree/medical-imaging/orthanc-sonador#62).
+		Null means active. A resource with an open job on it or on an ancestor is hidden from list
+		queries; the job record decides, and the column is reapplied whenever the resource is indexed.
+	'''
+	state = Column(SqlString(32), nullable=True)
+
+
 class CacheResourceMixin(CacheResourceDbPropertiesMixin):
 	'''	Mixin class providing Orthanc identifiers and cache fields for an Orthanc
 		MainDicomTags response.
@@ -59,6 +67,13 @@ class CacheResourceMixin(CacheResourceDbPropertiesMixin):
 		# Copy Orthanc DICOM properties to cache instance
 		ci.orthanc = rinstance.dicomdata
 		ci.mtime = mtime
+
+		# Reapply the hidden state of a resource with an open deletion job, where deferred deletion is configured
+		if hasattr(cls, 'state'):
+			from ..deferred.hiding import configured
+			if configured():
+				from .deletion import projected_state
+				ci.state = projected_state(session, rinstance.pk)
 		return ci
 
 	@classmethod
@@ -185,7 +200,7 @@ class CacheAclResourceMixin:
 		'''
 
 
-class CachePatient(CacheAclResourceMixin, CacheResourceMixin, DbBase):
+class CachePatient(CacheDeletionStateMixin, CacheAclResourceMixin, CacheResourceMixin, DbBase):
 	__tablename__ = 'sonador_cache_patient'
 
 	birth_date = Column(SqlDateTime(), nullable=True)
@@ -290,7 +305,7 @@ class CachePatient(CacheAclResourceMixin, CacheResourceMixin, DbBase):
 		return ci
 
 
-class CacheStudy(CacheAclResourceMixin, CacheResourceMixin, DbBase):
+class CacheStudy(CacheDeletionStateMixin, CacheAclResourceMixin, CacheResourceMixin, DbBase):
 	__tablename__ = 'sonador_cache_study'
 	__table_args__ = (Index('ix_sonador_cache_study_parent_id', 'parent_id'), { 'extend_existing': True })
 
@@ -422,7 +437,7 @@ class CacheStudy(CacheAclResourceMixin, CacheResourceMixin, DbBase):
 		return ci
 
 
-class CacheSeries(CacheAclResourceMixin, CacheResourceMixin, DbBase):
+class CacheSeries(CacheDeletionStateMixin, CacheAclResourceMixin, CacheResourceMixin, DbBase):
 	__tablename__ = 'sonador_cache_series'
 	__table_args__ = (Index('ix_sonador_cache_series_parent_id', 'parent_id'), { 'extend_existing': True })
 

@@ -1,0 +1,4 @@
+# Storage provider for the S3 API (oak-tree/medical-imaging/orthanc-s3 and the Orthanc Team AWS S3
+# plugin). Imported only when that provider is selected. Versions checked on the image's Python 3.14
+# in V-21 of oak-tree/medical-imaging/imaging-development-env#107.
+boto3>=1.44,<2
