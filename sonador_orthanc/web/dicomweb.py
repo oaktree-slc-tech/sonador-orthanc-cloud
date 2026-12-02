@@ -153,6 +153,13 @@ class DicomResourceMixin(ResourceBaseMixin):
 				'Unable to retrieve resource model instance, uid=%s does not exist' % ruid,
 				resource_details={ 'type': self.resource_type, 'uid': ruid })
 
+		# Resolve as absent while the resource has an open deletion job
+		from ..deferred.hiding import hidden
+		if di.resource is not None and hidden(session, di.resource.publicid):
+			raise ResourceDoesNotExist(
+				'Unable to retrieve resource model instance, uid=%s does not exist' % ruid,
+				resource_details={ 'type': self.resource_type, 'uid': ruid })
+
 		# Retrieve resource instance
 		return di.resource
 

@@ -35,6 +35,10 @@ python3 -m pytest tests_runtime
 The two suites bootstrap the import system differently (`tests/` stubs the runtime, `tests_runtime/`
 uses it), so run them as separate `pytest` invocations rather than one.
 
+Tests that need PostgreSQL or a storage emulator are skipped unless the services are named in the
+environment; each test module's docstring lists its variables. `SONADOR_TEST_DATABASE_URL` must name
+a scratch database: the tests drop and create its Sonador tables and schemas named `sonador_test_*`.
+
 
 ### Kafka Transport Security
 The Kafka producer supports TLS and SASL through an optional `security` block on
@@ -89,3 +93,148 @@ alembic upgrade head
 ```
 
 Revision `e4b7d1a9c3f5` indexes the `parent_id` columns of the study, series and instance cache tables with `CREATE INDEX CONCURRENTLY`, outside a transaction, so writes continue while the indexes build; each build still waits for transactions already open on its table. If the migration is interrupted, run `alembic upgrade head` again: an invalid index left by the interrupted build is dropped and built again, and valid indexes are kept. If it stops with "exists with an unexpected definition", the named index is not a plain btree index on `parent_id` with the column's collation, the default operator class and the default order; drop or rename it and run the migration again. Run one migration at a time.
+
+The deferred deletion revisions follow it: `7c3e91a5d2b4` (server configuration), `2b8f4d6a0c13`
+(storage identity, pacing rows and process registry), `5d9a2c7e4f61` (deletion jobs, and a nullable
+`state` column on the patient, study and series cache tables) and `9e4c1b7a3d58` (the guard in the
+database). The last one creates a function, a sequence and two triggers on the Orthanc index tables
+`resources` and `attachedfiles`, disabled. Creating and enabling a trigger needs the owner of those
+tables; with the reference configuration the plugin and the index plugin share one role.
+
+
+### Server Configuration
+Settings that an administrator changes while the server runs are kept in the table
+`sonador_server_configuration`, one row per key that has been set, and read from the database when
+they are used: a change through one instance is seen by every instance on its next read. Each key is
+declared in `sonador_orthanc/configuration.py` with its type, default and limits.
+
+| Key | Type | Default | Limits | Use |
+| --- | --- | --- | --- | --- |
+| `DeferredDelete.TakeoverHoldReleaseSeconds` | integer | 86400 | at least 3600 | Time after which a takeover hold whose former worker never returns is released |
+
+Routes, answered only to an administrator attached to the imaging server (the rule itself is
+Sonador's authorization decision; the view also requires a superuser):
+
+* `GET /sonador/configuration`: every declared key
+* `GET /sonador/configuration/{key}`, `PUT` with `{"Value": ...}`, and `DELETE` (back to the default)
+
+Each key is answered as `{"Key", "Value", "Default", "Minimum", "Maximum", "IsSet", "UpdatedAt",
+"UpdatedBy"}`. An undeclared key answers 404; a value of the wrong type or outside its limits answers
+400 with the limits, and nothing is written.
+
+
+### Deferred Resource Deletion
+A delete of a patient, study or series can be deferred: the request records a deletion job, hides the
+resource and answers `202 Accepted`; a worker removes the data in small paced steps afterwards. It is
+off by default. With no `Sonador.DeferredDelete` and no `Sonador.Storage` section nothing of it runs.
+
+**Asking.** `DELETE /patients|studies|series/{id}` with the header `Prefer: respond-async`, or
+`POST /tools/bulk-delete` with `"Asynchronous": true` (optional `"Priority"`). The answer is 202 with
+`Location` and `{"ID": ..., "Path": ...}` (a job, or for a bulk request a submission). A request that
+does not ask runs as before. While a resource has an open job, a synchronous delete, a reconstruct
+and a synchronous bulk delete naming it answer 409 with the reason `open-job`.
+
+A bulk delete, synchronous or deferred, is for a caller who holds the Delete permission (`remove`) on
+this imaging server, or a superuser. The permission is the one Sonador reports for this server; grants
+on single resources are not consulted. For a deferred request the plugin checks it before it accepts
+anything, and refuses with 403 `forbidden-resources`. The synchronous route goes to Orthanc's own bulk
+delete, and is authorized by Sonador's decision for the request (oak-tree/medical-imaging/sonador#87).
+
+A job hides its resource from the three resolvers that read the cache: `ResourceBaseMixin.get_resource()`
+(the cache routes), `DicomResourceMixin.get_resource()` (DICOMweb) and
+`DicomQueryMixin.get_base_resourcelist()` (cache queries). A C-FIND answered from the cache
+(`tasks/find.py`) is not filtered: it lists a resource until its job has removed it from the index.
+
+**Configuration** (`Sonador.DeferredDelete`, defaults shown):
+
+```json
+"DeferredDelete": {
+  "Enable": false, "Worker": "inprocess", "StepBudgetMs": 2000, "ThrottleMs": 1000,
+  "MaxRunningJobs": 1, "MaxOpenJobs": 100, "MaxJobAgeSeconds": 604800, "OwnershipSeconds": 60,
+  "BarrierRefreshSeconds": 10, "BarrierMaxAgeSeconds": 30, "MaxPendingObjects": 1000000,
+  "MaxStepInstances": 50, "PurgeGraceSeconds": 900, "StorageMaxAttempts": 10
+},
+"Storage": { "ThrottleMs": 200, "ReadThrottleMs": 20, "RequestTimeoutSeconds": 30, "SelfCheckSeconds": 300 }
+```
+
+A deferred request is accepted only when every process with a current heartbeat reports its storage
+provider active with the same storage identity, its refusal of ingest active and the `ReadCommitted`
+transaction mode, at least one runs the worker, and the guard is in place; otherwise it answers 503
+with the reason `not-active`. At the limits it answers 503 `admission-limit` with `Retry-After`.
+
+**Storage providers.** The plugin reaches stored objects itself, to confirm that a job's objects are
+gone and to remove what Orthanc left behind. One provider is chosen from the configuration:
+oak-tree/medical-imaging/orthanc-s3 (`S3`), or the Orthanc Team plugins `AwsS3Storage`,
+`AzureBlobStorage` and `GoogleCloudStorage`. Exactly one of these sections has to be present and its
+plugin loaded; the provider is inactive, with its reason, under hybrid mode, with an option it does
+not know, or when its self-check does not find attachments the index holds. The SDKs are installed
+from `requirements-storage-s3.txt` (`Dockerfile`, `Dockerfile.local`) and
+`requirements-storage-cloud.txt` (`Dockerfile.gcp`). Every provider request takes a grant from the
+deployment's pacing rows and is sent once. The age of a grant is measured from just before the
+statement that records it, after the row lock is held; that moment is no later than the grant. The SDK is given a connect timeout and a read timeout of
+half of `RequestTimeoutSeconds` each. These are the HTTP library's limits, not a deadline for the whole
+request: the connect timeout applies to each address that is tried, and the read timeout to each wait
+for data. A request can therefore last longer than `RequestTimeoutSeconds`, for example when the
+store's name resolves to several addresses that do not answer, or when the store keeps sending data
+slowly. A request is reported only once it has ended, and one that ended after
+`RequestTimeoutSeconds` is reported as a timeout. A job is bound to the
+storage identity of the instance that accepted it, and is worked only by instances configured for
+that store.
+
+**Refusal of ingest.** The guard in the database refuses a new patient, study, series or instance, and
+a new DICOM file, under a resource with an open job, for every process. Each process also refuses
+C-STORE for such a resource with status 0xA700.
+
+In this release a REST upload or STOW-RS instance is refused by the guard alone, with these limits:
+
+* The sender is not told why: a REST upload answers 503 and a STOW-RS request reports the instance
+  as failed (400), each with Orthanc's database error.
+* The PostgreSQL index plugin treats the refusal as a transaction it may retry, and runs the upload
+  again up to `MaximumConnectionRetries` times before it answers. Each refused instance therefore
+  takes longer than an accepted one. With the default of 10 retries, on a local stack (Orthanc
+  1.13.0, PostgreSQL index plugin 10.3, PostgreSQL 11.9 on the same host), it took about 6 seconds;
+  the delay grows with the retry setting and the database's latency.
+* The instance is not stored, and the sender is never told it was.
+
+**Routes** (administrators attached to the imaging server). The view also requires a superuser. The
+Sonador web application is accepted once Sonador resolves its verified server credential through the
+introspection endpoint, the companion change of oak-tree/medical-imaging/sonador#87; until then the
+routes refuse it.
+
+| Route | |
+| --- | --- |
+| `GET /sonador/deletions`, `GET /sonador/deletions/{id}` | Jobs, with their counts, holds, store and `Waiting` |
+| `POST /sonador/deletions/{id}/cancel`, `/pause`, `/resume` | Cancel (only while `accepted`), pause and resume |
+| `POST /sonador/deletions/{id}/retry` | A failed job, or a conflict with `{"Revision": n, "Resolution": "include" or "leave"}` |
+| `POST /sonador/deletions/{id}/release-hold` | `{"Epoch": "..."}`, after confirming the former worker is gone |
+| `GET /sonador/deletion-submissions/{id}` | A bulk submission and its outcome |
+| `GET /sonador/deletions/guard`, `POST /sonador/deletions/guard/disable` | The guard, whether the deployment is quiescent, and turning the guard off |
+| `GET /sonador/storage` | The storage provider of each live process, and whether they agree |
+
+A refusal is a JSON object with `Message` and `Reason`. Besides the reasons named above, the routes
+answer `forbidden` (403, not an administrator), `invalid-body` (400), `invalid-state` (409, an action
+the job's state does not allow), `not-cancellable` and `conflict-changed` (409), `guard-in-use` (409,
+the guard cannot be turned off while it is needed), `unknown-job`, `unknown-hold` and
+`unknown-submission` (404). The configuration routes answer `unknown-key` (404) and `invalid-value`
+(400).
+
+What the actions authorize:
+
+* **Pause** stops the job from starting new steps. A step that has already been prepared or sent to
+  Orthanc can still complete, and its instances are then removed.
+* **Retry of a conflict** names the conflict's `Revision`; a conflict that has changed since it was
+  read answers 409 with the current one. The resolution applies to every instance the conflict
+  reports:
+  * `include` deletes them as they are stored now, replaced instances and instances found under the
+    resource outside the recorded scope included;
+  * `leave` keeps them, with their stored objects, and the resource stays with them.
+* **Release of a hold** lets the job reach `purged` although the former worker may still send the
+  step the hold names; confirm that process is gone first.
+* **Cancel** is possible only before the first step, and makes the resource visible again.
+
+**Changing the index plugin or the store.** An upgrade of the PostgreSQL index plugin, a restore, or
+DDL on `resources` or `attachedfiles` can remove the guard; do it only when
+`GET /sonador/deletions/guard` reports `Quiescent`. Change the bucket, root path, endpoint, storage
+structure or encryption only when no job is open: a job is never confirmed against another store, and
+waits until its own store is configured again.
+

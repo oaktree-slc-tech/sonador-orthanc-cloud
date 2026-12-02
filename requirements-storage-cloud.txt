@@ -1,0 +1,7 @@
+# Storage providers for the Orthanc Team object storage plugins carried by Dockerfile.gcp: AWS S3,
+# Azure Blob Storage and Google Cloud Storage. Each SDK is imported only when its provider is
+# selected. Versions checked on the image's Python 3.14 in V-21 of
+# oak-tree/medical-imaging/imaging-development-env#107.
+-r requirements-storage-s3.txt
+azure-storage-blob>=12.31,<13
+google-cloud-storage>=3.17,<4

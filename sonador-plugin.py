@@ -106,6 +106,9 @@ def orthanc_db_onstart(changeType, level, resource):
 	'''	Initialize database tables and AutoDb tables after server startup
 	'''
 	import sonador_orthanc.db.displayattr
+	import sonador_orthanc.db.deferred
+	import sonador_orthanc.db.deletion
+	import sonador_orthanc.db.configuration
 
 	DbBase.metadata.create_all(bind=ORTHANC_SQLENGINE, checkfirst=True)
 	AutoDbBase.prepare(autoload_with=ORTHANC_SQLENGINE)
@@ -156,6 +159,18 @@ def orthanc_sonador_onstop(changeType, level, resource):
 	ORTHANC_SONADOR_MANAGER.stop()
 
 
+# Deferred deletion stops first, so that its worker releases its jobs and its process is marked
+# stopped whatever happens in the callbacks after it
+DEFERRED_RUNTIME = None
+
+
+def orthanc_deferred_onstop(changeType, level, resource):
+	if DEFERRED_RUNTIME is not None:
+		DEFERRED_RUNTIME.stop()
+
+
+ORTHANC_SONADOR_MANAGER.register_serverchange_callback(
+	orthanc.ChangeType.ORTHANC_STOPPED, orthanc_deferred_onstop)
 ORTHANC_SONADOR_MANAGER.register_serverchange_callback(
 	orthanc.ChangeType.ORTHANC_STARTED, orthanc_sonador_onstart)
 ORTHANC_SONADOR_MANAGER.register_serverchange_callback(
@@ -288,3 +303,33 @@ def orthanc_sysinfo_onstart(changeType, level, resource):
 
 ORTHANC_SONADOR_MANAGER.register_serverchange_callback(
 	orthanc.ChangeType.ORTHANC_STARTED, orthanc_sysinfo_onstart)
+
+
+
+# Server configuration stored in the Orthanc database, changed by administrators while the server runs
+def orthanc_configuration_onstart(changeType, level, resource):
+	import sonador_orthanc.db.configuration
+	from sonador_orthanc.web.configuration import init_configuration_endpoints
+	init_configuration_endpoints(ORTHANC_SONADOR_MANAGER, OrthancSession)
+
+
+ORTHANC_SONADOR_MANAGER.register_serverchange_callback(
+	orthanc.ChangeType.ORTHANC_STARTED, orthanc_configuration_onstart)
+
+
+
+# Deferred resource deletion. Started only when `Sonador.DeferredDelete` or `Sonador.Storage` is
+# configured; with neither, nothing of it runs. Its stop callback is registered above, ahead of the
+# server manager's.
+def orthanc_deferred_onstart(changeType, level, resource):
+	global DEFERRED_RUNTIME
+	from sonador_orthanc.deferred.runtime import init_deferred
+
+	try:
+		DEFERRED_RUNTIME = init_deferred(CONF, ORTHANC_SONADOR_MANAGER, OrthancSession)
+	except Exception as err:
+		logger.error('Unable to start deferred deletion. Error:\n%s.\nTraceback:\n%s' % (err, traceback.format_exc()))
+
+
+ORTHANC_SONADOR_MANAGER.register_serverchange_callback(
+	orthanc.ChangeType.ORTHANC_STARTED, orthanc_deferred_onstart)
