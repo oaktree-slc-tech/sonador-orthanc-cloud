@@ -1,7 +1,7 @@
 # syntax = docker/dockerfile:experimental
 
 
-FROM orthancteam/orthanc:26.11.0-full as build
+FROM orthancteam/orthanc:26.11.1-full as build
 ARG AUTH_COMMIT_SHA
 
 # Install Dependencies
