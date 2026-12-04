@@ -22,8 +22,10 @@ VERSION_MARKER = '-- sonador_deletion_guard version %d' % VERSION
 
 # Schema version and patch level of the PostgreSQL index plugin (global properties 1 and 4) on which
 # the write paths were checked (V-20 of oak-tree/medical-imaging/imaging-development-env#107:
-# index plugin 10.2 and 10.3)
-VERIFIED_INDEX_SCHEMAS = {(6, 10)}
+# index plugin 10.2 and 10.3). Patch level 11 (index plugin 11.0, orthancteam/orthanc:26.11.0) changes
+# only DeleteResource, which records a deleted resource only when its row was found, and adds an index
+# on AttachedFiles.uuid; no resource or attachment write path changes.
+VERIFIED_INDEX_SCHEMAS = {(6, 10), (6, 11)}
 
 TRIGGERS_SQL = text('''
 	SELECT t.tgname, c.relname, t.tgenabled FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
