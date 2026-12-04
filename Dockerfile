@@ -1,13 +1,13 @@
 # syntax = docker/dockerfile:experimental
 
 
-FROM orthancteam/orthanc:26.8.2-full as build
+FROM orthancteam/orthanc:26.11.0-full as build
 ARG AUTH_COMMIT_SHA
 
 # Install Dependencies
 #  - git: clones the plugin sources
 #  - mercurial: kept as a fallback framework source. Since the plugin pins itself to
-#    0.12.0-sonador, its CMake takes the release path and fetches an MD5-verified
+#    0.12.1-sonador, its CMake takes the release path and fetches an MD5-verified
 #    Orthanc 1.13.0 tarball over HTTPS rather than cloning "mainline" over "hg";
 #    passing -DORTHANC_FRAMEWORK_SOURCE=hg still works for debugging a build.
 #  - libarchive-tools: supplies bsdtar. TAR_EXECUTABLE redirects the framework's
