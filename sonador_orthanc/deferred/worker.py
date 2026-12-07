@@ -118,6 +118,66 @@ def related_tables(cachemodel):
 
 _CLEANUP_SQL = None
 
+# Recorded resources the job removed that are absent from the index: their cache and related rows are
+# removed by the worker when the process that removed them did not (S-1)
+ABSENT_INSTANCES = REMOVED_INSTANCES + ' AND NOT EXISTS (SELECT 1 FROM resources r WHERE r.publicid = o.owner_publicid)'
+
+
+def repair_left_rows(session, job_id):
+	'''	Remove the cache rows and related rows (private and date/time tags, comments, ACL policies,
+		reviewer worklist items) of resources the job removed and that are absent from the index.
+
+		They are normally removed by the change callbacks of the Orthanc process that removed the
+		resource; a process that stopped after its native call never runs them. Only rows of recorded
+		resources genuinely absent from the index are touched, each at its own level, so live, replaced
+		and out-of-scope resources keep theirs:
+
+		* nothing is removed through a descendant: no descendant cleanup, and a parent's cache row is
+		  removed only when the lock statement returned it and no child cache row remains, so the
+		  `parent_id` cascade reaches nothing; a child row inserted meanwhile waits on that lock. A
+		  parent that still has a child cache row is left whole, related rows included, and the
+		  completion check keeps the job from `removed`.
+		* a parent whose cache row was not there when locked is not deleted: only its related rows go,
+		  each statement conditional on the cache row still being absent, so a parent row created
+		  concurrently keeps them.
+		* the caller holds the job's row lock (`_own`), so a worker that lost the job cannot interleave.
+		* every statement is idempotent: an interrupted repair is repeated safely.
+
+		@returns int: number of resources whose rows were removed
+	'''
+	from sqlalchemy import delete as sql_delete, exists, select
+	from ..db.cache import CachePatient, CacheStudy, CacheSeries, CacheInstance
+	from ..tasks.maintenance.cache import cache_related_row_deletes
+	children = {CachePatient: CacheStudy, CacheStudy: CacheSeries, CacheSeries: CacheInstance}
+	repaired = 0
+	# Bottom up: a parent is considered after the rows of its eligible children are gone
+	for level, model in ((3, CacheInstance), (2, CacheSeries), (1, CacheStudy), (0, CachePatient)):
+		absent = ABSENT_INSTANCES if level == 3 else REMOVED_RESOURCES % level
+		left = set()
+		for table, column in related_tables(model):
+			left.update(r[0] for r in session.execute(text('SELECT DISTINCT %s FROM %s WHERE %s IN (%s)' % (column, table, column, absent)),
+				{'job': job_id}))
+		for uid in sorted(left):
+			child = children.get(model)
+			if child is not None:
+				# Lock the cache row: a child row inserted meanwhile waits for this transaction (its key check)
+				locked = session.execute(select(model.uid).where(model.uid == uid).with_for_update()).first()
+				if locked is None:
+					# No row was locked: leave the cache row alone, and remove a related row only while no
+					# cache row of the resource exists, in the statement that removes it
+					absent_row = ~exists().where(model.uid == uid)
+					for statement in cache_related_row_deletes(model, uid):
+						session.execute(statement.where(absent_row).execution_options(synchronize_session=False))
+					repaired += 1
+					continue
+				if session.execute(select(exists().where(child.parent_id == uid))).scalar():
+					continue
+			session.execute(sql_delete(model).where(model.uid == uid).execution_options(synchronize_session=False))
+			for statement in cache_related_row_deletes(model, uid):
+				session.execute(statement.execution_options(synchronize_session=False))
+			repaired += 1
+	return repaired
+
 
 def cleanup_left_sql():
 	'''	One statement naming each table that still holds a row of something the job removed (S-1)
@@ -476,6 +536,11 @@ class Worker:
 				logger.warning('Deletion job %s: %d instance(s) under the resource are outside the scope; conflict' % (job.id, len(left_over)))
 				return
 			tables = [r[0] for r in session.execute(cleanup_left_sql(), {'job': job.id})]
+			if tables:
+				repaired = repair_left_rows(session, job.id)
+				if repaired:
+					logger.warning('Deletion job %s: removed the cache rows of %d resource(s) absent from the index' % (job.id, repaired))
+				tables = [r[0] for r in session.execute(cleanup_left_sql(), {'job': job.id})]
 			if tables:
 				rounds = self.cache_rounds[job.id] = self.cache_rounds.get(job.id, 0) + 1
 				if rounds >= CACHE_ROUNDS_TO_FAIL:

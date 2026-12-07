@@ -110,7 +110,7 @@ declared in `sonador_orthanc/configuration.py` with its type, default and limits
 
 | Key | Type | Default | Limits | Use |
 | --- | --- | --- | --- | --- |
-| `DeferredDelete.TakeoverHoldReleaseSeconds` | integer | 86400 | at least 3600 | Time after which a takeover hold whose former worker never returns is released |
+| `DeferredDelete.TakeoverHoldReleaseSeconds` | integer | 60 | at least 10 | Time after which a takeover hold whose former worker never returns is released |
 
 Routes, answered only to an administrator attached to the imaging server (the rule itself is
 Sonador's authorization decision; the view also requires a superuser):
@@ -154,7 +154,8 @@ A job hides its resource from the three resolvers that read the cache: `Resource
   "BarrierRefreshSeconds": 10, "BarrierMaxAgeSeconds": 30, "MaxPendingObjects": 1000000,
   "MaxStepInstances": 50, "PurgeGraceSeconds": 900, "StorageMaxAttempts": 10
 },
-"Storage": { "ThrottleMs": 200, "ReadThrottleMs": 20, "RequestTimeoutSeconds": 30, "SelfCheckSeconds": 300 }
+"Storage": { "ThrottleMs": 200, "ReadThrottleMs": 20, "RequestTimeoutSeconds": 30, "SelfCheckSeconds": 300,
+  "ReconcileMinimumAgeSeconds": 86400 }
 ```
 
 A deferred request is accepted only when every process with a current heartbeat reports its storage
@@ -210,13 +211,19 @@ routes refuse it.
 | `GET /sonador/deletion-submissions/{id}` | A bulk submission and its outcome |
 | `GET /sonador/deletions/guard`, `POST /sonador/deletions/guard/disable` | The guard, whether the deployment is quiescent, and turning the guard off |
 | `GET /sonador/storage` | The storage provider of each live process, and whether they agree |
+| `POST /sonador/storage/reconcile` | Start a reconciliation report (`{"MinimumAgeSeconds": n}`, optional) |
+| `GET /sonador/storage/reconcile/{id}` | A report: state, store, counts and removal outcomes; with `list` (`candidates`, `protected` or `foreign`), `since` and `limit`, one page of a list |
+| `POST /sonador/storage/reconcile/{id}/remove` | Remove the candidates of a complete report: `{"SingleDatabase": true}`, and an optional larger `MinimumAgeSeconds` |
+| `POST /sonador/storage/reconcile/{id}/resume` | Return a stopped report to the state it left |
 
 A refusal is a JSON object with `Message` and `Reason`. Besides the reasons named above, the routes
 answer `forbidden` (403, not an administrator), `invalid-body` (400), `invalid-state` (409, an action
 the job's state does not allow), `not-cancellable` and `conflict-changed` (409), `guard-in-use` (409,
 the guard cannot be turned off while it is needed), `unknown-job`, `unknown-hold` and
 `unknown-submission` (404). The configuration routes answer `unknown-key` (404) and `invalid-value`
-(400).
+(400). The reconciliation routes answer `storage-inactive` (503), `storage-mismatch`, `run-unfinished`,
+`not-complete` and `removal-requested` (409), `statement-required`, `age-too-low`, `invalid-body` and
+`invalid-list` (400), and `unknown-run` (404).
 
 What the actions authorize:
 
@@ -235,6 +242,46 @@ What the actions authorize:
 **Changing the index plugin or the store.** An upgrade of the PostgreSQL index plugin, a restore, or
 DDL on `resources` or `attachedfiles` can remove the guard; do it only when
 `GET /sonador/deletions/guard` reports `Quiescent`. Change the bucket, root path, endpoint, storage
-structure or encryption only when no job is open: a job is never confirmed against another store, and
-waits until its own store is configured again.
+structure or encryption only when no job is open and no reconciliation report is `running` or
+`removing`: a job is never confirmed against another store, and waits until its own store is
+configured again; a report is stopped with `storage-identity`. To continue it, configure every
+instance for its store again, make sure no other report is `running` or `removing`, and call
+`POST /sonador/storage/reconcile/{id}/resume`. A stopped report does not resume by itself.
+
+### Storage Reconciliation
+An object can be left in the store with no record in the index, when a removal fails or Orthanc stops
+between the index commit and the removal. A reconciliation report finds such objects through the
+storage provider, the same way for every supported storage plugin, and removes them only when an
+administrator asks.
+
+* **Report.** `POST /sonador/storage/reconcile` lists the store in name order and sorts each object.
+  One whose name stands for an attachment the index holds is counted. One the index does not hold is
+  a *candidate* when it is older than the report's minimum age (`ReconcileMinimumAgeSeconds`, 24 hours
+  by default; a request may ask for more, not less), and *protected* otherwise, because an upload
+  writes its object before the index records it. One whose name does not stand for an attachment is
+  *foreign*, and is never removed. A report removes nothing.
+* **Removal.** Asked for once a report is `complete`, with the statement that the bucket serves one
+  Orthanc database (objects written by another database cannot be told apart from orphans). It takes
+  no object names: it acts on the report's candidates. The first request decides; the same request
+  again changes nothing, and one with another minimum age is refused with the recorded request. Just
+  before each object is removed it is checked again: an object that is gone is `absent`, and one the
+  index holds again, or whose modification time, as the store reports it at that check, is younger
+  than the minimum age (it was written again after the report), is `skipped`. A removal that fails is `failed`, with its error, and a later report
+  lists the object again. `finished` means every candidate has an outcome, not that every one was
+  removed: read the counts.
+* **One report at a time.** A second report is refused while one is `running` or `removing`. A report
+  is bound to the store of the instance that starts it, and starting or removing needs every instance
+  to agree on that store. It is worked by the instances that run the worker
+  (`Sonador.DeferredDelete.Worker`), whether or not deletion jobs are enabled; when no live worker is
+  configured for its store it stops with `storage-identity`; after three failed batches in a row it
+  stops with the error. A stopped report continues only through `POST .../resume`, once its store is
+  configured again and no other report is unfinished. A report that is still `running` or
+  `removing` needs no request: when the instance working on it stops, or its storage provider stops
+  being active, another instance configured for the store takes it over after `OwnershipSeconds`.
+* **Limits.** Objects orphaned before this capability was deployed cannot be told apart from later
+  ones. An object written again under its name between the final check and its removal request, one
+  batch, is not protected, nor is an upload whose object is older than the minimum age and not yet
+  recorded in the index. Where the store keeps deleted data (versioning, soft delete), a removed object
+  has no live copy but may still be retained by the bucket's policy; the report shows the retention
+  state.
 

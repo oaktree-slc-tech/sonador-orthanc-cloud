@@ -802,6 +802,33 @@ def test_a_worker_claims_only_jobs_of_its_own_store(Session, ready):
 		assert jobs.waiting_reason(s, j, Runtime(Session), guard.verify, processes) == 'storage-identity'
 
 
+def test_the_waiting_reason_of_an_open_job_follows_the_workers_of_its_own_store(Session, ready):
+	rt = Runtime(Session)
+	make_study(Session, 'zw', series=1, per_series=1)
+	[(_, job_id, _)], _ = accept(Session, rt, ['S-zw'])
+	other = 'c' * 64
+
+	def worker(identity, active, worker=True):
+		return dict(worker=worker, provider_active=active, storage_identity=identity, hostname='x')
+
+	with Session() as s:
+		j = s.get(deletion_models.DeletionJob, job_id)
+		bound = j.storage_identity
+		reason = lambda *processes: jobs.waiting_reason(s, j, Runtime(Session), guard.verify, list(processes))
+		# No worker of the bound store, whether the other store's provider is active or not
+		assert reason(worker(other, True)) == 'storage-identity'
+		assert reason(worker(other, False)) == 'storage-identity'
+		# Workers of the bound store
+		assert reason(worker(bound, True)) == ''
+		assert reason(worker(bound, False)) == 'storage-inactive'
+		# The bound store's workers are inactive and another store's are active
+		assert reason(worker(bound, False), worker(other, True)) == 'storage-inactive'
+		assert reason(worker(bound, True), worker(other, False)) == ''
+		# A process that is not a worker counts for neither
+		assert reason(worker(bound, True, worker=False)) == 'no-worker'
+		assert reason() == 'no-worker'
+
+
 def test_a_clean_stop_releases_jobs_without_a_hold(Session, ready):
 	store = Store()
 	rt = Runtime(Session, store=store)
@@ -957,7 +984,7 @@ def test_runtime_stop_does_not_release_while_the_worker_thread_is_still_working(
 	loop = runtime_module.Loop('worker', 0.1, w.run_once, stop_event)
 	loop.start()
 	assert entered.wait(10)
-	fake = types.SimpleNamespace(stop_event=stop_event, threads=[loop], settings=rt.settings, worker=w,
+	fake = types.SimpleNamespace(stop_event=stop_event, threads=[loop], settings=rt.settings, worker=w, reconcile_worker=None,
 		registry=types.SimpleNamespace(stop=lambda: None), storage=types.SimpleNamespace(provider=None))
 	runtime_module.DeferredRuntime.stop(fake)          # joins for 4 x StepBudgetMs + 5 s, then gives up
 	assert loop.is_alive()
@@ -1177,7 +1204,9 @@ def test_a_child_finish_and_an_ancestor_admission_in_either_order_leave_the_chil
 
 
 def test_removed_waits_for_every_cache_and_related_row_of_what_was_removed(Session, ready, monkeypatch):
+	# Rows the worker may not remove (here: the repair is switched off) keep the job from removed
 	monkeypatch.setattr(worker_module, 'CACHE_ROUNDS_TO_FAIL', 3)
+	monkeypatch.setattr(worker_module, 'repair_left_rows', lambda session, job_id: 0)
 	store = Store()
 	rt = Runtime(Session, store=store)
 	make_study(Session, 'cl', series=2, per_series=1, store=store)
@@ -1207,6 +1236,201 @@ def test_removed_waits_for_every_cache_and_related_row_of_what_was_removed(Sessi
 	assert cache_state(Session, 'sonador_cache_series', 'SE-cl-1') is None
 	with Session() as s:
 		assert s.execute(text("SELECT count(*) FROM sonador_cache_study WHERE uid = 'S-cl'")).scalar() == 1
+
+
+def related_rows(Session, levels):
+	'''	A cache row and every related row (tags, comments, ACL policies, worklist items) for each
+		resource; `levels` is [(cache model, uid, parent uid)], parents first
+	'''
+	with Session() as s:
+		for model, uid, parent in levels:
+			row = {'uid': uid}
+			if parent is not None:
+				row['parent_id'] = parent
+			s.execute(model.__table__.insert(), [row])
+			for table, column in worker_module.related_tables(model)[1:]:
+				t = DbBase.metadata.tables[table]
+				values = {column: uid}
+				if column != 'uid':
+					values['uid'] = str(uuid.uuid4())
+				if 'date_tag' in t.columns:
+					values.update(date_tag='0008,0020', time_tag='0008,0030')
+				s.execute(t.insert(), [values])
+		s.commit()
+
+
+def rows_of(Session, model, uid):
+	'''	Tables holding a row of the resource: its cache row or a related row
+	'''
+	with Session() as s:
+		return {table for table, column in worker_module.related_tables(model)
+			if s.execute(text('SELECT count(*) FROM %s WHERE %s = :u' % (table, column)), {'u': uid}).scalar()}
+
+
+def all_tables(model):
+	return {t for t, _ in worker_module.related_tables(model)}
+
+
+def test_rows_left_by_a_former_owner_that_stopped_are_removed_and_its_hold_still_decides(Session, ready):
+	'''	The former owner's native call removed an instance from the index, and its process stopped
+		before its change callbacks removed the cache rows. The next owner removes them and the job
+		reaches removed; the hold keeps it there until it is released; it is purged after that.
+	'''
+	store = Store()
+	rt = Runtime(Session, store=store)
+	make_study(Session, 'kd', series=2, per_series=1, store=store)
+	CS, CSE, CI = cache_models.CacheStudy, cache_models.CacheSeries, cache_models.CacheInstance
+	related_rows(Session, [(CS, 'S-kd', None), (CSE, 'SE-kd-0', 'S-kd'), (CSE, 'SE-kd-1', 'S-kd'),
+		(CI, 'I-kd-0-0', 'SE-kd-0'), (CI, 'I-kd-1-0', 'SE-kd-1')])
+	[(_, job_id, _)], _ = accept(Session, rt, ['SE-kd-0'])
+	former = Worker(Runtime(Session, store=store), native_delete=lambda ids: None)
+	former.claim()
+	native = delete_from_index(Session, store)
+	with Session() as s:
+		s.execute(text("UPDATE sonador_deletion_object SET index_state = 'executing', generation = 1, step = 1 WHERE job_id = :j "
+			"AND owner_publicid = 'I-kd-0-0' AND attachment_type = 1"), {'j': job_id})
+		s.execute(text("UPDATE sonador_deletion_job SET ownership_expires_at = now() - interval '1 second' WHERE id = :j"), {'j': job_id})
+		s.commit()
+	native(['I-kd-0-0'])                                 # the former owner's call, whose callbacks never ran
+	assert rows_of(Session, CI, 'I-kd-0-0') and rows_of(Session, CSE, 'SE-kd-0')
+
+	w = Worker(rt, native_delete=native)
+	j = run_until(w, Session, job_id, ('purged', 'failed-retryable', 'conflict'), limit=60)
+	assert j.state == 'removed', (j.state, j.reason, j.error)
+	assert not rows_of(Session, CI, 'I-kd-0-0') and not rows_of(Session, CSE, 'SE-kd-0')
+	# What the job did not remove keeps its rows
+	assert rows_of(Session, CI, 'I-kd-1-0') == all_tables(CI)
+	assert rows_of(Session, CSE, 'SE-kd-1') == all_tables(CSE)
+	assert rows_of(Session, CS, 'S-kd') == all_tables(CS)
+	with Session() as s:
+		h = s.query(deletion_models.DeletionHold).filter_by(job_id=job_id).one()
+	assert h.epoch == former.epoch and h.released_at is None
+
+	# The former process is gone; an operator releases its hold
+	with Session() as s:
+		actions.release_hold(s, job_id, {'Epoch': former.epoch})
+		s.commit()
+	j = run_until(w, Session, job_id, ('purged',), limit=40)
+	assert j.state == 'purged'
+	with Session() as s:
+		assert s.execute(text("SELECT count(*) FROM sonador_deletion_object WHERE job_id = :j AND object_state <> 'confirmed'"),
+			{'j': job_id}).scalar() == 0
+
+
+def test_the_repair_keeps_the_rows_of_resources_in_the_index_and_can_be_repeated(Session, ready):
+	store = Store()
+	rt = Runtime(Session, store=store)
+	make_study(Session, 'rp', series=1, per_series=2, store=store)
+	CI = cache_models.CacheInstance
+	related_rows(Session, [(cache_models.CacheStudy, 'S-rp', None), (cache_models.CacheSeries, 'SE-rp-0', 'S-rp'),
+		(CI, 'I-rp-0-0', 'SE-rp-0'), (CI, 'I-rp-0-1', 'SE-rp-0')])
+	[(_, job_id, _)], _ = accept(Session, rt, ['SE-rp-0'])
+	with Session() as s:
+		# Both recorded as removed; only the first is absent from the index
+		s.execute(text("UPDATE sonador_deletion_object SET index_state = 'index-removed' WHERE job_id = :j AND owner_level = 3"), {'j': job_id})
+		s.execute(text("DELETE FROM resources WHERE publicid = 'I-rp-0-0'"))
+		s.commit()
+	with Session() as s:
+		assert worker_module.repair_left_rows(s, job_id) == 1
+		s.commit()
+	assert not rows_of(Session, CI, 'I-rp-0-0')
+	assert rows_of(Session, CI, 'I-rp-0-1') == all_tables(CI)
+	with Session() as s:
+		assert worker_module.repair_left_rows(s, job_id) == 0
+		s.commit()
+	assert rows_of(Session, CI, 'I-rp-0-1') == all_tables(CI)
+
+
+def test_the_repair_cascades_to_no_live_or_out_of_scope_descendant(Session, ready):
+	'''	A recorded series absent from the index whose cache still names a child that is live (here: an
+		instance stored under another series, with a stale cache link to the removed one). Nothing is
+		removed through the series: its child's rows and its own rows stay, and the job waits.
+	'''
+	store = Store()
+	rt = Runtime(Session, store=store)
+	make_study(Session, 'st', series=2, per_series=1, store=store)
+	CS, CSE, CI = cache_models.CacheStudy, cache_models.CacheSeries, cache_models.CacheInstance
+	related_rows(Session, [(CS, 'S-st', None), (CSE, 'SE-st-0', 'S-st'), (CSE, 'SE-st-1', 'S-st'),
+		(CI, 'I-st-0-0', 'SE-st-0'), (CI, 'I-live', 'SE-st-0')])
+	add_resource(Session, 3, 'I-live', 'SE-st-1')        # live in the index, under the series the job keeps
+	[(_, job_id, _)], _ = accept(Session, rt, ['SE-st-0'])
+	with Session() as s:
+		s.execute(text("UPDATE sonador_deletion_object SET index_state = 'index-removed' WHERE job_id = :j AND owner_publicid = 'I-st-0-0'"), {'j': job_id})
+		s.execute(text("DELETE FROM resources WHERE publicid IN ('I-st-0-0', 'SE-st-0')"))
+		s.commit()
+	with Session() as s:
+		assert worker_module.repair_left_rows(s, job_id) == 1          # the absent instance only
+		s.commit()
+	assert not rows_of(Session, CI, 'I-st-0-0')
+	assert rows_of(Session, CI, 'I-live') == all_tables(CI)
+	assert rows_of(Session, CSE, 'SE-st-0') == all_tables(CSE)
+	with Session() as s:
+		assert [r[0] for r in s.execute(worker_module.cleanup_left_sql(), {'job': job_id})], 'the completion check still sees the series'
+
+
+def test_a_parent_cache_row_created_after_the_lock_found_none_keeps_its_rows_and_child(engine, Session, ready):
+	'''	The recorded series is absent from the index and has no cache row, but related rows remain. Right
+		after the repair's lock statement finds no cache row, another connection creates the series'
+		cache row and a retained child. Nothing of the series or the child is removed.
+	'''
+	from sqlalchemy import event
+	store = Store()
+	rt = Runtime(Session, store=store)
+	make_study(Session, 'cc', series=2, per_series=1, store=store)
+	CS, CSE, CI = cache_models.CacheStudy, cache_models.CacheSeries, cache_models.CacheInstance
+	related_rows(Session, [(CS, 'S-cc', None), (CSE, 'SE-cc-0', 'S-cc'), (CI, 'I-cc-0-0', 'SE-cc-0')])
+	[(_, job_id, _)], _ = accept(Session, rt, ['SE-cc-0'])
+	with Session() as s:
+		s.execute(text("UPDATE sonador_deletion_object SET index_state = 'index-removed' WHERE job_id = :j AND owner_publicid = 'I-cc-0-0'"), {'j': job_id})
+		s.execute(text("DELETE FROM resources WHERE publicid IN ('I-cc-0-0', 'SE-cc-0')"))
+		s.execute(text("DELETE FROM sonador_cache_series WHERE uid = 'SE-cc-0'"))     # the cascade takes the instance row too
+		s.commit()
+	assert rows_of(Session, CSE, 'SE-cc-0') == all_tables(CSE) - {'sonador_cache_series'}
+	fired, armed = [], []
+
+	def lock_seen(conn, cursor, statement, parameters, context, executemany):
+		if 'FOR UPDATE' in statement and 'sonador_cache_series' in statement:
+			armed.append(True)
+
+	def concurrent(conn, cursor, statement, parameters, context, executemany):
+		# Just before the first removal that follows the lock: the series and a retained child appear
+		if armed and not fired and statement.lstrip().upper().startswith('DELETE'):
+			fired.append(True)
+			with engine.begin() as other:
+				other.execute(text("INSERT INTO sonador_cache_series (uid, parent_id) VALUES ('SE-cc-0', 'S-cc')"))
+				other.execute(text("INSERT INTO sonador_cache_instance (uid, parent_id) VALUES ('I-cc-keep', 'SE-cc-0')"))
+	event.listen(engine, 'after_cursor_execute', lock_seen)
+	event.listen(engine, 'before_cursor_execute', concurrent)
+	try:
+		with Session() as s:
+			worker_module.repair_left_rows(s, job_id)
+			s.commit()
+	finally:
+		event.remove(engine, 'after_cursor_execute', lock_seen)
+		event.remove(engine, 'before_cursor_execute', concurrent)
+	assert fired, 'the lock statement was not reached'
+	assert rows_of(Session, CSE, 'SE-cc-0') == all_tables(CSE), 'the series created concurrently lost a row'
+	with Session() as s:
+		assert s.execute(text("SELECT count(*) FROM sonador_cache_instance WHERE uid = 'I-cc-keep'")).scalar() == 1
+
+
+def test_a_worker_that_lost_the_job_repairs_nothing(Session, ready):
+	store = Store()
+	rt = Runtime(Session, store=store)
+	make_study(Session, 'lj', series=1, per_series=1, store=store)
+	CI = cache_models.CacheInstance
+	related_rows(Session, [(cache_models.CacheStudy, 'S-lj', None), (cache_models.CacheSeries, 'SE-lj-0', 'S-lj'), (CI, 'I-lj-0-0', 'SE-lj-0')])
+	[(_, job_id, _)], _ = accept(Session, rt, ['S-lj'])
+	w = Worker(rt, native_delete=delete_from_index(Session, store))
+	assert w.claim() == job_id
+	with Session() as s:
+		s.execute(text("UPDATE sonador_deletion_object SET index_state = 'index-removed' WHERE job_id = :j AND owner_level = 3"), {'j': job_id})
+		s.execute(text("DELETE FROM resources WHERE publicid = 'I-lj-0-0'"))
+		s.execute(text('UPDATE sonador_deletion_job SET generation = generation + 1 WHERE id = :j'), {'j': job_id})
+		s.commit()
+	with pytest.raises(worker_module.LostJob):
+		w.complete_index(job_id)
+	assert rows_of(Session, CI, 'I-lj-0-0') == all_tables(CI)
 
 
 def test_a_leave_resolution_accounts_for_attachments_of_retained_parents(Session, ready, monkeypatch):

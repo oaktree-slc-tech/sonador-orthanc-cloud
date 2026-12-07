@@ -109,6 +109,7 @@ def orthanc_db_onstart(changeType, level, resource):
 	import sonador_orthanc.db.deferred
 	import sonador_orthanc.db.deletion
 	import sonador_orthanc.db.configuration
+	import sonador_orthanc.db.reconcile
 
 	DbBase.metadata.create_all(bind=ORTHANC_SQLENGINE, checkfirst=True)
 	AutoDbBase.prepare(autoload_with=ORTHANC_SQLENGINE)

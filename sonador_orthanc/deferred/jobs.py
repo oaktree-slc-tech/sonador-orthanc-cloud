@@ -446,10 +446,12 @@ def waiting_reason(session, job, runtime, guard_check, processes=None):
 	workers = [p for p in processes if p['worker']]
 	if not workers:
 		return 'no-worker'
-	if not any(p['provider_active'] for p in workers):
-		return 'storage-inactive'
-	if not any(p['provider_active'] and p['storage_identity'] == job.storage_identity for p in workers):
+	# The bound store is judged by the workers configured for it: another store's activity is not its reason
+	bound = [p for p in workers if p['storage_identity'] == job.storage_identity]
+	if not bound:
 		return 'storage-identity'
+	if not any(p['provider_active'] for p in bound):
+		return 'storage-inactive'
 	return ''
 
 
