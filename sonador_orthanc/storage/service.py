@@ -25,16 +25,20 @@ logger = logging.getLogger(__name__)
 
 
 CONF_SECTION = 'Storage'
-DEFAULTS = {'ThrottleMs': 200, 'ReadThrottleMs': 20, 'RequestTimeoutSeconds': 30, 'SelfCheckSeconds': 300}
+DEFAULTS = {'ThrottleMs': 200, 'ReadThrottleMs': 20, 'RequestTimeoutSeconds': 30, 'SelfCheckSeconds': 300,
+	'ReconcileMinimumAgeSeconds': 86400}
 
 REASON_SELF_CHECK = 'self-check-failed'
 REASON_NOT_CHECKED = 'not-checked'
 SELF_CHECK_ATTACHMENTS = 5
+SELF_CHECK_MAX_EXAMINED = 20        # samples examined in one check, replacements included
 
 RECENT_ATTACHMENTS_SQL = text('''
 	SELECT a.uuid, a.filetype FROM attachedfiles a JOIN resources r ON r.internalid = a.id
 	ORDER BY r.internalid DESC, a.filetype LIMIT :n
 ''')
+
+ATTACHMENT_INDEXED_SQL = text('SELECT 1 FROM attachedfiles WHERE uuid = :u AND filetype = :t LIMIT 1')
 
 
 def storage_settings(conf_sonador):
@@ -119,28 +123,23 @@ class StorageService:
 
 	def self_check(self):
 		'''	Up to five recent attachments of the index are each required to be found under the name
-			the provider computes. With an empty index, one listing request has to succeed.
+			the provider computes. An attachment the store definitively reports absent is looked up
+			again in a fresh read of the index: one still indexed fails the check, and one that has left
+			(a deletion removed it meanwhile) is replaced by the next recent attachment. An unknown or
+			refused answer, or a failed index read, fails the check. At most `SELF_CHECK_MAX_EXAMINED`
+			attachments are examined: a check that cannot confirm its samples within that fails. When
+			no sample is confirmed, or the index is empty after the samples, one listing request has to
+			succeed: a check never passes without the store's answer. No database transaction is held
+			across a provider call.
 		'''
 		if self.provider is None:
 			self.publish()
 			return False
-		with self.sessionmaker() as session:
-			recent = [tuple(r) for r in session.execute(RECENT_ATTACHMENTS_SQL, {'n': SELF_CHECK_ATTACHMENTS})]
-			session.commit()
-
 		ok, detail = True, None
-		if recent:
-			for uuid, atype in recent:
-				states = self.provider.stat(self.provider.names(uuid, atype))
-				if not any(s.state == STATE_PRESENT for s in states):
-					ok = False
-					detail = {'Attachment': uuid, 'Type': atype, 'States': [s.json() for s in states]}
-					break
-		else:
-			try:
-				self.provider.list_page(None, limit=1)
-			except Exception as err:
-				ok, detail = False, {'Listing': getattr(err, 'reason', type(err).__name__)}
+		try:
+			ok, detail = self._check_samples()
+		except Exception as err:
+			ok, detail = False, {'Index': '%s: %s' % (type(err).__name__, err)}
 
 		with self._lock:
 			self._checked = True
@@ -152,6 +151,54 @@ class StorageService:
 			logger.error('Storage provider self-check failed: %s' % detail)
 		self.publish()
 		return ok
+
+	def _recent(self, count, skip):
+		'''	The `count` most recent attachments not in `skip`, read in a session of their own
+		'''
+		with self.sessionmaker() as session:
+			rows = [tuple(r) for r in session.execute(RECENT_ATTACHMENTS_SQL, {'n': count + len(skip)})]
+			session.commit()
+		return [r for r in rows if r not in skip][:count]
+
+	def _indexed(self, uuid, atype):
+		with self.sessionmaker() as session:
+			found = session.execute(ATTACHMENT_INDEXED_SQL, {'u': uuid, 't': atype}).first() is not None
+			session.commit()
+		return found
+
+	def _check_samples(self):
+		'''	@returns (ok, detail)
+		'''
+		examined, confirmed, left = set(), 0, []
+		while confirmed < SELF_CHECK_ATTACHMENTS:
+			batch = self._recent(SELF_CHECK_ATTACHMENTS - confirmed, examined)
+			if not batch:
+				break
+			for uuid, atype in batch:
+				if len(examined) >= SELF_CHECK_MAX_EXAMINED:
+					return False, {'Exhausted': len(examined), 'Confirmed': confirmed, 'LeftTheIndex': left}
+				examined.add((uuid, atype))
+				states = self.provider.stat(self.provider.names(uuid, atype))
+				if any(s.state == STATE_PRESENT for s in states):
+					confirmed += 1
+					continue
+				failure = {'Attachment': uuid, 'Type': atype, 'States': [s.json() for s in states]}
+				if not states or any(s.state != STATE_ABSENT for s in states):
+					return False, failure            # unknown or refused: never confirms
+				if self._indexed(uuid, atype):
+					return False, failure            # absent and still indexed
+				left.append(uuid)                    # removed meanwhile: replaced by the next recent one
+		if left:
+			logger.info('Storage provider self-check: %d sampled attachments left the index during the check' % len(left))
+		# A check passes only with storage confirmation. With no sample confirmed (an empty index, or one
+		# that filled after the sampling read), or with the index empty now whatever was confirmed before
+		# it emptied, a listing has to succeed
+		if not confirmed or not self._recent(1, set()):
+			try:
+				self.provider.list_page(None, limit=1)
+			except Exception as err:
+				return False, {'Listing': getattr(err, 'reason', type(err).__name__), 'Confirmed': confirmed, 'LeftTheIndex': left}
+		return True, None
 
 	def refresh_retention(self):
 		if self.provider is not None:

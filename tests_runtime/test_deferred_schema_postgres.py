@@ -134,3 +134,54 @@ def test_migration_chain_starts_at_the_current_head():
 	assert revisions[0].down_revision == 'e4b7d1a9c3f5'
 	for prev, cur in zip(revisions, revisions[1:]):
 		assert cur.down_revision == prev.revision
+
+
+# Storage reconciliation (oak-tree/medical-imaging/orthanc-sonador#68): after the guard migration
+
+RECONCILE_MIGRATION = '6a1f3c9e2d84_storage_reconciliation.py'
+
+
+def test_reconciliation_migration_and_models_produce_the_same_tables():
+	from sonador_orthanc.db import reconcile
+	models = (reconcile.ReconcileRun, reconcile.ReconcileObject)
+	for schema in ('sonador_test_mig', 'sonador_test_meta'):
+		reset(schema)
+		e = engine_for(schema)
+		deferred.DbBase.metadata.create_all(e, tables=[deferred.StorageIdentity.__table__])
+		e.dispose()
+
+	e = engine_for('sonador_test_mig')
+	with e.begin() as conn:
+		module = load(RECONCILE_MIGRATION)
+		module.op = Operations(MigrationContext.configure(conn))
+		module.upgrade()
+	e.dispose()
+	e = engine_for('sonador_test_meta')
+	deferred.DbBase.metadata.create_all(e, tables=[m.__table__ for m in models])
+	e.dispose()
+
+	mig, meta = describe('sonador_test_mig'), describe('sonador_test_meta')
+	assert mig[0] == meta[0], 'columns differ'
+	assert mig[1] == meta[1], 'indexes differ'
+	assert mig[2] == meta[2], 'constraints differ'
+	assert any('uq_sonador_storage_reconcile_unfinished' in i and 'UNIQUE' in i for i in mig[1])
+	for schema in ('sonador_test_mig', 'sonador_test_meta'):
+		e = create_engine(DATABASE_URL)
+		with e.connect() as conn:
+			assert conn.execute(text('''SELECT collation_name FROM information_schema.columns WHERE table_schema = :s
+				AND table_name = 'sonador_storage_reconcile_object' AND column_name = 'name' '''), {'s': schema}).scalar() == 'C'
+		e.dispose()
+
+	e = engine_for('sonador_test_mig')
+	with e.begin() as conn:
+		module.op = Operations(MigrationContext.configure(conn))
+		module.downgrade()
+	e.dispose()
+	assert {c[0] for c in describe('sonador_test_mig')[0]} == {'sonador_storage_identity'}
+
+
+def test_reconciliation_migration_follows_the_guard():
+	assert load(RECONCILE_MIGRATION).down_revision == load('9e4c1b7a3d58_deletion_guard.py').revision
+	heads = {load(n).revision for n in os.listdir(VERSIONS) if n.endswith('.py')} - \
+		{load(n).down_revision for n in os.listdir(VERSIONS) if n.endswith('.py')}
+	assert heads == {load(RECONCILE_MIGRATION).revision}

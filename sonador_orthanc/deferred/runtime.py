@@ -58,7 +58,8 @@ class DeferredRuntime:
 		transaction_mode = (orthanc_conf.get('PostgreSQL') or {}).get('TransactionMode', 'ReadCommitted')
 		self.registry = ProcessRegistry(sessionmaker, hostname=hostname, enable=self.settings.Enable,
 			worker=self.settings.Enable and self.settings.runs_worker, transaction_mode=transaction_mode,
-			intervals={INTERVAL_DELETION_STEP: self.settings.ThrottleMs})
+			intervals={INTERVAL_DELETION_STEP: self.settings.ThrottleMs},
+			capabilities={'reconcile': self.settings.runs_worker})
 		self.storage = StorageService(orthanc_conf, sessionmaker, registry=self.registry,
 			loaded_plugins=plugins if plugins is not None else loaded_plugins())
 
@@ -66,6 +67,7 @@ class DeferredRuntime:
 		self.barrier = ExcludedSet(sessionmaker, self.settings.BarrierRefreshSeconds, self.settings.BarrierMaxAgeSeconds)
 		self.guard_enabled = False
 		self.worker = None
+		self.reconcile_worker = None
 
 	def add_loop(self, name, interval, task, first_delay=0.0):
 		t = Loop(name, interval, task, self.stop_event, first_delay=first_delay)
@@ -95,6 +97,12 @@ class DeferredRuntime:
 			from .worker import Worker
 			self.worker = Worker(self)
 			self.add_loop('worker', self.worker.interval, self.worker.run_once, first_delay=1)
+		if self.settings.runs_worker:
+			# Reconciliation does not need deletion jobs to be enabled: it runs on every process that
+			# runs the worker (AR-6 of oak-tree/medical-imaging/orthanc-sonador#68)
+			from ..storage.reconcile import ReconcileWorker
+			self.reconcile_worker = ReconcileWorker(self)
+			self.add_loop('reconcile', self.reconcile_worker.interval, self.reconcile_worker.run_once, first_delay=1)
 		for t in self.threads:
 			t.start()
 		logger.warning('Deferred deletion runtime started: enable=%s worker=%s storage=%s' % (
@@ -127,6 +135,8 @@ class DeferredRuntime:
 			t.join(timeout=self.settings.StepBudgetMs / 1000.0 * 4 + 5)
 		if self.worker is not None:
 			self.worker.stop()
+		if self.reconcile_worker is not None:
+			self.reconcile_worker.stop()
 		try:
 			self.registry.stop()
 		except Exception as err:
@@ -147,12 +157,13 @@ def init_deferred(orthanc_conf, sonador_manager, sessionmaker):
 	runtime = DeferredRuntime(orthanc_conf, sessionmaker)
 	CURRENT = runtime
 
-	from ..storage.web import StorageStatusView
+	from ..storage.web import StorageStatusView, init_reconcile_endpoints
 	from .web import init_deletion_endpoints
 	from .barrier import make_cstore_filter
 	orthanc.RegisterRestCallback('/sonador/storage', StorageStatusView.as_view(
 		sonador_manager=sonador_manager, sessionmaker=sessionmaker, storage_service=runtime.storage))
 	init_deletion_endpoints(sonador_manager, sessionmaker, enabled=settings.Enable)
+	init_reconcile_endpoints(sonador_manager, sessionmaker)
 
 	runtime.start(register_ingest_filter=lambda barrier: orthanc.RegisterIncomingCStoreInstanceFilter(make_cstore_filter(barrier)))
 	return runtime

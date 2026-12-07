@@ -86,10 +86,10 @@ def call(view_class, Session, method, uri, user=None, body=None, headers=None):
 
 def test_unset_key_reads_as_its_default(Session):
 	with Session() as s:
-		assert server_configuration.read_value(s, KEY) == 86400
+		assert server_configuration.read_value(s, KEY) == 60
 	status, body = call(ConfigurationKeyView, Session, 'GET', '/sonador/configuration/' + KEY, ADMIN)
 	assert status == 200
-	assert body == {'Key': KEY, 'Value': 86400, 'Default': 86400, 'Minimum': 3600, 'Maximum': None,
+	assert body == {'Key': KEY, 'Value': 60, 'Default': 60, 'Minimum': 10, 'Maximum': None,
 		'IsSet': False, 'UpdatedAt': None, 'UpdatedBy': None}
 
 
@@ -101,10 +101,10 @@ def test_set_is_seen_by_a_second_session_and_reset_returns_the_default(Session):
 		assert server_configuration.read_value(other, KEY) == 7200
 
 	status, body = call(ConfigurationKeyView, Session, 'DELETE', '/sonador/configuration/' + KEY, ADMIN)
-	assert status == 200 and body['Value'] == 86400 and not body['IsSet']
+	assert status == 200 and body['Value'] == 60 and not body['IsSet']
 	assert body['UpdatedAt'] is None and body['UpdatedBy'] is None
 	with Session() as other:
-		assert server_configuration.read_value(other, KEY) == 86400
+		assert server_configuration.read_value(other, KEY) == 60
 
 
 def test_list_returns_every_declared_key(Session):
@@ -112,12 +112,12 @@ def test_list_returns_every_declared_key(Session):
 	assert status == 200 and [k['Key'] for k in body] == sorted(server_configuration.DECLARED)
 
 
-@pytest.mark.parametrize('value', ['7200', 7200.5, True, None, 3599, -1])
+@pytest.mark.parametrize('value', ['7200', 7200.5, True, None, 9, -1])
 def test_wrong_type_or_below_the_limit_answers_400_and_writes_nothing(Session, value):
 	status, body = call(ConfigurationKeyView, Session, 'PUT', '/sonador/configuration/' + KEY, ADMIN, {'Value': value})
 	assert status == 400
 	assert body['Reason'] == 'invalid-value'
-	assert ('at least 3600' in body['Message'])
+	assert ('at least 10' in body['Message'])
 	with Session() as s:
 		assert s.query(ServerConfiguration).count() == 0
 

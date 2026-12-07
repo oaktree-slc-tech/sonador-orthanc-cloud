@@ -39,7 +39,7 @@ class ConfigurationKey:
 TAKEOVER_HOLD_RELEASE_SECONDS = 'DeferredDelete.TakeoverHoldReleaseSeconds'
 
 DECLARED = {k.key: k for k in (
-	ConfigurationKey(TAKEOVER_HOLD_RELEASE_SECONDS, int, 86400, minimum=3600,
+	ConfigurationKey(TAKEOVER_HOLD_RELEASE_SECONDS, int, 60, minimum=10,
 		description='Time after which a takeover hold whose former worker never returns is released'),
 )}
 
