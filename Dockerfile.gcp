@@ -1,7 +1,7 @@
 # syntax = docker/dockerfile:experimental
 
 
-FROM orthancteam/orthanc:26.11.0-full as build
+FROM orthancteam/orthanc:26.11.1-full as build
 ARG AUTH_COMMIT_SHA
 
 # Install Dependencies
@@ -42,7 +42,7 @@ RUN cd /tmp/orthanc \
 
 
 # The Osimis "full" image contains all cloud storage plugins along
-FROM orthancteam/orthanc:26.11.0-full
+FROM orthancteam/orthanc:26.11.1-full
 ARG CI_COMMIT_SHA
 ARG CLI_CI_COMMIT_SHA
 
