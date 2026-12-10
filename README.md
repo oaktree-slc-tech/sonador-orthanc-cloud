@@ -190,6 +190,10 @@ Each Dockerfile builds the Sonador authorization plugin from source in place of 
 one, and installs this plugin and the
 [Sonador CLI](https://code.oak-tree.tech/oak-tree/medical-imaging/sonador-cli).
 
+The CLI has its own virtual environment, `/opt/sonador-cli/.venv`, built in a separate stage
+from the same base image, so its packages never replace the plugin's in the system Python. Run
+it as `sonador-cli`.
+
 | File | Base image | Builds |
 | --- | --- | --- |
 | `Dockerfile` | `oaktreetech/orthanc-s3` | The `latest` image, in CI. It reads the commit to build from a secret that GitLab CI supplies |
@@ -219,6 +223,30 @@ DOCKER_BUILDKIT=1 docker build -f Dockerfile.local -t orthanc-sonador:my-branch 
     --build-arg CI_COMMIT_SHA=my-branch .
 ```
 
+
+
+
+## Status probe
+`maintenance/orthanc-server-status.py` runs `sonador-cli pacs status` and exits with its code:
+0 when the server reaches Sonador and its index database, otherwise non-zero. Use it as the
+container's liveness probe.
+
+The CLI's connection settings come from the container environment first. A variable that is
+not set, or is empty, is taken from the `Sonador` section of the Orthanc configuration:
+
+| Variable | Orthanc `Sonador` key |
+| --- | --- |
+| `SONADOR_URL` | `SonadorUrl` |
+| `SONADOR_APITOKEN` | `ApiToken` |
+| `SONADOR_ACCESS_ID` | `AccessId` |
+| `SONADOR_SECRET_KEY` | `SecretKey` |
+| `SONADOR_VERIFY_SSL` | `VerifySSL` |
+| `SONADOR_INTERNAL_DNS` | `InternalDns` |
+| `SONADOR_IMAGING_SERVER` | `OrthancServerId` |
+
+The configuration is read from `ORTHANC_CONFIG_LINUX` (default `/etc/orthanc`). For a folder, its
+`*.json` files are read in name order and the first with a `Sonador` section is used.
+`SONADOR_CLI_BINARY` overrides the CLI path (`/usr/local/bin/sonador-cli`).
 
 
 ## Development
