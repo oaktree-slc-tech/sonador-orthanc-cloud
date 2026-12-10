@@ -12,7 +12,7 @@ sonador>=0.4.7,<0.5
 # Python plugin fails to install and Orthanc stops. Cap below 3 until the client moves to
 # the 3.x API.
 nameparser<3
-sonador-orthanc-common>=0.3.0
+sonador-orthanc-common>=0.3.1
 
 # Data Streaming
 confluent-kafka>=2.3.0
