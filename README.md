@@ -123,6 +123,50 @@ Each key is answered as `{"Key", "Value", "Default", "Minimum", "Maximum", "IsSe
 400 with the limits, and nothing is written.
 
 
+### Web Application Session
+Sonador opens Orthanc Explorer 2 and the legacy explorer through the launch route, which keeps the
+user's Sonador session token in a cookie so that every request of the application carries it:
+API calls, preview images, links opened in a new tab, reloads and bookmarks.
+
+* `GET /sonador/launch?token=<session token>&next=<page>` checks the token with Sonador, stores it in
+  the cookie `sonador-orthanc-session` (`HttpOnly`, `SameSite=Lax`, `Path=/`) and redirects to
+  `next`: `ui/app/` (the default) or `app/explorer.html`. An unknown token answers 403.
+* `POST /sonador/logout` removes the cookie.
+
+The authorization plugin has to read the cookie:
+
+```json
+"Authorization": {
+    "TokenCookies": ["sonador-orthanc-session"]
+}
+```
+
+A `POST`, `PUT` or `DELETE` whose only credential is the cookie (no `Authorization` or `token` header)
+is refused unless its `Origin`, or without one its `Referer`, is this server: the same scheme, host and
+port, a missing port standing for the scheme's default. Only `http` and `https` origins count.
+
+* With `SessionCookie.Origins` set, the server is those origins, and the forwarded and `Host` headers play no part in the check.
+* Otherwise the scheme is the proxy's `X-Forwarded-Proto`, or the scheme Orthanc serves itself
+  (`SslEnabled`); the host and port are the proxy's `X-Forwarded-Host`, or `Host`. A header that
+  lists several values is refused rather than guessed at.
+
+Without `SessionCookie.Origins`, a proxy that terminates TLS must send `X-Forwarded-Proto`, and a proxy
+that forwards `Host` without the port the browser used must send `X-Forwarded-Host` with it, or the
+applications' own changes are refused. The proxy must set these headers itself, overwriting any
+that the client sent, as nginx's `proxy_set_header` does:
+
+```
+proxy_set_header X-Forwarded-Host  $http_host;
+proxy_set_header X-Forwarded-Proto $scheme;
+```
+
+| Setting (`Sonador.SessionCookie`) | Default | Use |
+| --- | --- | --- |
+| `Secure` | `"auto"` | `true` or `false` forces the `Secure` attribute; `"auto"` sets it when `X-Forwarded-Proto` is `https`, or, without that header, when Orthanc serves HTTPS itself (`SslEnabled`) |
+| `MaxAge` | none | Lifetime of the cookie in seconds; without it the cookie lasts the browser session |
+| `Origins` | none | The server's public origin, or a list of them (`"https://imaging.example"`); when set, the forwarded headers are not used for the origin check |
+
+
 ### Deferred Resource Deletion
 A delete of a patient, study or series can be deferred: the request records a deletion job, hides the
 resource and answers `202 Accepted`; a worker removes the data in small paced steps afterwards. It is

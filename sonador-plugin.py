@@ -198,6 +198,12 @@ orthanc.RegisterRestCallback('/sonador/internal/series/change/(.*)', OrthancEven
 	delete_event_type=SONADOR_RESOURCE_DELETE_SERIES, resource_class=orthanc.ResourceType.SERIES))
 
 
+# Browser session for the Orthanc web applications: Sonador opens them through /sonador/launch,
+# which stores the user's session token in a cookie
+from sonador_orthanc.web.session import init_session_endpoints
+init_session_endpoints(ORTHANC_SONADOR_MANAGER, CONF_SONADOR)
+
+
 
 # PostgreSQL Resource Cache: Enable API Routes and Resource Indexing
 
