@@ -1,331 +1,280 @@
 # Sonador Orthanc Plugin
+[Sonador](https://sonador.oak-tree.tech) is an open source platform for medical imaging visualization and research.
+Sonador helps researchers and developers solve clinical and scientific challenges by providing 
+tools to create real-time, secure, and scalable solutions. A Sonador Deployment is composed of two components:
+* a web application, which manages users, groups and access rights,
+* and one or more imaging servers, which store the DICOM data
+
+ Each imaging server is an [Orthanc](https://www.orthanc-server.com/) PACS instance.
+
+This repository holds the plugin that makes an Orthanc server a Sonador imaging server. It is a
+Python program that Orthanc loads through its [Python plugin](https://orthanc.uclouvain.be/book/plugins/python.html) 
+and runs inside the Orthanc process. It adds the following to Orthanc:
+
+| Capability | What the plugin does |
+| --- | --- |
+| Registration | Records the server in the web application at startup, and applies the DICOM modalities and DICOMweb remotes configured there |
+| Resource cache | Keeps tables of patients, studies, series and instances in the index database. Queries, the DICOMweb study list and C-FIND are answered from them |
+| Access control | Stores access lists for users and groups on patients, studies and series, and limits query results to what the caller may see |
+| Review data | Stores comments on studies and series, worklists that assign studies to reviewers, Series Tags (coded labels on a series) and the DICOM attributes a group chooses to display |
+
+Kafka export, deferred deletion, storage reconciliation and browser sessions for Orthanc's own web
+applications are listed under [Advanced features](#advanced-features).
+
+Other parts of an imaging server are separate projects. The
+[Sonador authorization plugin](https://code.oak-tree.tech/oak-tree/medical-imaging/orthanc-authorization)
+asks the web application whether each request is allowed. Orthanc's PostgreSQL plugin stores the
+index, and a storage plugin such as
+[orthanc-s3](https://code.oak-tree.tech/oak-tree/medical-imaging/orthanc-s3) stores the DICOM files.
+The container image built from this repository packages all of them.
+
+[Orthanc Sonador Plugin Architecture](https://code.oak-tree.tech/oak-tree/medical-imaging/imaging-development-env/-/wikis/dev.orthanc-plugin)
+describes the plugin's design.
 
 
-### Dependencies
-The plugin's Python dependencies are listed in `requirements.txt`, including the [Sonador IO client](https://code.oak-tree.tech/oak-tree/medical-imaging/sonador-client) (`sonador`) from the Sonador package repository. The plugin requires the 0.4 IO line from 0.4.7 (`sonador>=0.4.7,<0.5`, pydicom 2), the first release with `sonador.apisettings.display_attrs`; IO's own runtime dependencies come from its package metadata.
 
-```bash
-pip install -r requirements.txt
+## Deployment
+An imaging server needs the container image, a PostgreSQL database for the Orthanc index, an object
+store for the DICOM files, and a running Sonador web application. Kafka is optional. The
+[Sonador Production Deployment Guide](https://code.oak-tree.tech/oak-tree/medical-imaging/imaging-development-env/-/wikis/prod.deployment-guide)
+covers a whole deployment on Kubernetes. The steps for the imaging server are:
+
+1. In the Sonador web application, create an API token and a record for the imaging server.
+2. Write the [Orthanc configuration](#configuration) and mount it in `/etc/orthanc/`.
+3. Apply the [database migrations](#database-migrations).
+4. Start the container.
+5. Check that the server registered. It is listed in the web application, and the
+   [Sonador CLI](https://code.oak-tree.tech/oak-tree/medical-imaging/sonador-cli) command
+   `pacs status --server <imaging server ID>` reports its connection status.
+
+The local development stack runs the migrations in one Docker Compose service and the server in
+another. A shortened copy of its two Orthanc services:
+
+```yaml
+orthanc-init-db:
+  image: oaktreetech/orthanc-sonador
+  volumes:
+  - ./orthanc.json:/etc/orthanc/orthanc.json:ro
+  entrypoint: ["bash", "-c"]
+  command:
+  - cd /opt/orthanc/orthanc-sonador && alembic upgrade head
+
+orthanc:
+  image: oaktreetech/orthanc-sonador
+  ports:
+  - 8042:8042   # HTTP: REST API and DICOMweb
+  - 4242:4242   # DICOM
+  volumes:
+  - ./orthanc.json:/etc/orthanc/orthanc.json:ro
+  environment:
+    POSTGRESQL_PLUGIN_ENABLED: "true"
+    PYTHON_PLUGIN_ENABLED: "true"
+    DICOM_WEB_PLUGIN_ENABLED: "true"
+    AUTHORIZATION_PLUGIN_ENABLED: "true"
+  depends_on:
+    orthanc-init-db:
+      condition: service_completed_successfully
 ```
 
-For development against an unmerged IO revision, the local Docker stack mounts this repository into the container, and a `sonador` checkout at the repository root (ignored by git) is imported ahead of the installed package.
+The full file, with the database and the proxy, is `compose/pacs-secure.yaml` in the
+[environment repository](https://code.oak-tree.tech/oak-tree/medical-imaging/imaging-development-env).
+On Kubernetes the migrations run in an
+[init container](https://kubernetes.io/docs/concepts/workloads/pods/init-containers/).
 
+### Container image
+CI builds the `master` branch and publishes `oaktreetech/orthanc-sonador` under these tags:
 
-### Tests
-Unit tests live in `tests/` and cover the Kafka producer configuration builder — the protocol and
-credential matrix, every validation failure, and the log redaction of secrets.
+| Tag | Object storage |
+| --- | --- |
+| `latest` | S3 and S3-compatible stores, through orthanc-s3 |
+| `gcp` | Google Cloud Storage, Azure Blob Storage and AWS S3, through the Orthanc Team storage plugins |
 
-They do **not** require the plugin's runtime: the Orthanc SDK and the Sonador imaging stack are
-stubbed by `tests/conftest.py`, so the suite runs against a bare checkout with nothing installed but
-pytest.
+The plugin is installed in `/opt/orthanc/orthanc-sonador`.
 
-```bash
-pip install -r requirements-dev.txt
-python -m pytest
-```
-
-`tests_runtime/` holds tests that exercise the view classes with their real dependencies and
-doubles only for the database session, the request output and the Kafka producer. They need the
-plugin's runtime, so run them inside the plugin container:
-
-```bash
-python3 -m pytest tests_runtime
-```
-
-The two suites bootstrap the import system differently (`tests/` stubs the runtime, `tests_runtime/`
-uses it), so run them as separate `pytest` invocations rather than one.
-
-Tests that need PostgreSQL or a storage emulator are skipped unless the services are named in the
-environment; each test module's docstring lists its variables. `SONADOR_TEST_DATABASE_URL` must name
-a scratch database: the tests drop and create its Sonador tables and schemas named `sonador_test_*`.
-
-
-### Kafka Transport Security
-The Kafka producer supports TLS and SASL through an optional `security` block on
-`Sonador.Kafka` in the Orthanc JSON configuration:
+### Configuration
+Orthanc loads the plugin and its Lua event script through these options in its JSON configuration:
 
 ```json
-"Sonador": {
-  "Kafka": {
-    "topic": "orthanc-index",
-    "servers": ["kafka:9093"],
-    "security": {
-      "protocol": "SASL_SSL",
-      "ssl": { "ca": "/etc/orthanc/certs/ca.pem", "verifyHostname": true },
-      "sasl": {
-        "mechanism": "SCRAM-SHA-512",
-        "username": "orthanc",
-        "passwordFile": "/run/secrets/kafka_sasl_password"
-      }
-    }
+{
+  "PythonScript": "/opt/orthanc/orthanc-sonador/sonador-plugin.py",
+  "LuaScripts": ["/opt/orthanc/orthanc-sonador/lua/SonadorEvents.lua"]
+}
+```
+
+The plugin reads these sections:
+
+```json
+{
+  "Sonador": {
+    "SonadorUrl": "https://sonador.example.com",
+    "ApiToken": "<API token>",
+    "OrthancServerId": "<imaging server ID>",
+    "VerifySSL": true
+  },
+  "PostgreSQL": {
+    "EnableIndex": true,
+    "EnableStorage": false,
+    "Host": "orthanc-db",
+    "Port": 5432,
+    "Database": "images",
+    "Username": "orthanc",
+    "Password": "<password>"
+  },
+  "DicomWeb": {
+    "Enable": true,
+    "Root": "/dicom-web/"
   }
 }
 ```
 
-Omit the block entirely and the producer is built with `bootstrap.servers` alone, exactly as before
-the option existed — an existing PLAINTEXT deployment upgrades with no configuration change.
+A working server also needs the sections for Orthanc, the authorization plugin and the storage
+plugin, which
+[Sonador Configuration Options](https://code.oak-tree.tech/oak-tree/medical-imaging/imaging-development-env/-/wikis/prod.config)
+describes.
 
-**Supply credentials by file reference (`passwordFile`, `keyPasswordFile`), not inline.** The Orthanc
-JSON is a committed file under compose and a ConfigMap — not a Secret — under Kubernetes, so an
-inline password is a secret in version control. Where both forms are present the file wins and a
-warning is logged naming the key, never the value.
+* `VerifySSL`: the plugin verifies the web application's certificate only when this is true.
+* `PostgreSQL`: the plugin opens its own connections to the index database with `Host`, `Port`,
+  `Database`, `Username` and `Password`, and ignores a `ConnectionUri`.
+* `DicomWeb.Root`: the plugin adds its DICOMweb routes under this path.
 
-A configuration that cannot work fails at plugin startup with a message naming the offending key,
-including a certificate or secret path that is missing or unreadable. Full key reference, the
-librdkafka property each key maps to, and the validation rules are documented in [Data Streaming with
-Kafka](https://code.oak-tree.tech/oak-tree/medical-imaging/imaging-development-env/-/wikis/dev.kafka).
+If a section is missing or disabled:
 
+| Section | Result |
+| --- | --- |
+| `Sonador` or `PostgreSQL` | The plugin raises an error while Orthanc loads it |
+| `DicomWeb` missing, or its `Enable` false | Orthanc starts and the plugin logs an error. The DICOMweb routes are missing, the modalities and remotes configured in Sonador are never applied, and queued Kafka messages are not sent on schedule |
 
-### Database Setup
-The Orthanc/Sonador plugin uses Alembic to manage a subset of tables which manage the resource cache, procedure worklists, user access controls, group-curated display attributes (`sonador_display_attribute`), and Series Tags (`sonador_tag`, including each tag's `meta` display-attribute document). These tables are separate from those managed by the PostgreSQL plugin of Orthanc and must be created by running an Alembic migration. Quickstart:
+The server must reach the web application when it starts. If registration fails three times, 30
+seconds apart, the plugin shuts Orthanc down.
 
-* (Production) Create an [init container (for Kubernetes)](https://kubernetes.io/docs/concepts/workloads/pods/init-containers/) to run the Alembic commands (see below).
-* (Development) Use `docker exec -it <container-name>` to launch a prompt within the container to run migration commands.
+The configuration holds a database password and an API token. Mount the file that contains them
+from a Kubernetes Secret or a Docker secret, and keep it out of version control. Sonador
+Configuration Options shows how to split the configuration between a ConfigMap and a Secret.
 
-Apply all database migrations:
+### Database migrations
+The plugin's tables are managed with [Alembic](https://alembic.sqlalchemy.org/). When you upgrade
+the image, apply the migrations before Orthanc starts with the new version:
 
 ```bash
-# Switch to plugin directory in the container
 cd /opt/orthanc/orthanc-sonador
-
-# Run Alembic migrations
 alembic upgrade head
 ```
 
-Revision `e4b7d1a9c3f5` indexes the `parent_id` columns of the study, series and instance cache tables with `CREATE INDEX CONCURRENTLY`, outside a transaction, so writes continue while the indexes build; each build still waits for transactions already open on its table. If the migration is interrupted, run `alembic upgrade head` again: an invalid index left by the interrupted build is dropped and built again, and valid indexes are kept. If it stops with "exists with an unexpected definition", the named index is not a plain btree index on `parent_id` with the column's collation, the default operator class and the default order; drop or rename it and run the migration again. Run one migration at a time.
+Alembic reads the database settings from the Orthanc configuration in `/etc/orthanc`. Run the
+command in a container of the same image with the same configuration mounted, as the
+`orthanc-init-db` service above does. If the configuration is elsewhere, name the file or folder in
+the environment variable `ORTHANC_CONFIG_LINUX`. When it names a folder, Alembic
+parses every file in it as JSON, so the folder must hold only JSON files without comments.
 
-The deferred deletion revisions follow it: `7c3e91a5d2b4` (server configuration), `2b8f4d6a0c13`
-(storage identity, pacing rows and process registry), `5d9a2c7e4f61` (deletion jobs, and a nullable
-`state` column on the patient, study and series cache tables) and `9e4c1b7a3d58` (the guard in the
-database). The last one creates a function, a sequence and two triggers on the Orthanc index tables
-`resources` and `attachedfiles`, disabled. Creating and enabling a trigger needs the owner of those
-tables; with the reference configuration the plugin and the index plugin share one role.
+Never run two migration commands against the same database at once.
 
-
-### Server Configuration
-Settings that an administrator changes while the server runs are kept in the table
-`sonador_server_configuration`, one row per key that has been set, and read from the database when
-they are used: a change through one instance is seen by every instance on its next read. Each key is
-declared in `sonador_orthanc/configuration.py` with its type, default and limits.
-
-| Key | Type | Default | Limits | Use |
-| --- | --- | --- | --- | --- |
-| `DeferredDelete.TakeoverHoldReleaseSeconds` | integer | 60 | at least 10 | Time after which a takeover hold whose former worker never returns is released |
-
-Routes, answered only to an administrator attached to the imaging server (the rule itself is
-Sonador's authorization decision; the view also requires a superuser):
-
-* `GET /sonador/configuration`: every declared key
-* `GET /sonador/configuration/{key}`, `PUT` with `{"Value": ...}`, and `DELETE` (back to the default)
-
-Each key is answered as `{"Key", "Value", "Default", "Minimum", "Maximum", "IsSet", "UpdatedAt",
-"UpdatedBy"}`. An undeclared key answers 404; a value of the wrong type or outside its limits answers
-400 with the limits, and nothing is written.
+Run the migrations as the database role that owns Orthanc's index tables. One revision builds
+indexes on the cache tables while the server runs.
+[Database and migrations](https://code.oak-tree.tech/oak-tree/medical-imaging/imaging-development-env/-/wikis/dev.orthanc-plugin#database-and-migrations)
+has the details.
 
 
-### Web Application Session
-Sonador opens Orthanc Explorer 2 and the legacy explorer through the launch route, which keeps the
-user's Sonador session token in a cookie so that every request of the application carries it:
-API calls, preview images, links opened in a new tab, reloads and bookmarks.
 
-* `GET /sonador/launch?token=<session token>&next=<page>` checks the token with Sonador, stores it in
-  the cookie `sonador-orthanc-session` (`HttpOnly`, `SameSite=Lax`, `Path=/`) and redirects to
-  `next`: `ui/app/` (the default) or `app/explorer.html`. An unknown token answers 403.
-* `POST /sonador/logout` removes the cookie.
+## Advanced features
+| Feature | What it does | Enabled by | Documentation |
+| --- | --- | --- | --- |
+| Kafka export | Publishes resource, comment and worklist events to a Kafka topic, with TLS and SASL if required | A `Sonador.Kafka` section | [Data Streaming with Kafka](https://code.oak-tree.tech/oak-tree/medical-imaging/imaging-development-env/-/wikis/dev.kafka) |
+| Deferred deletion | Returns from a delete request immediately and removes the patient, study or series in the background, at a limited rate | `Sonador.DeferredDelete` with `Enable` set to true | [Deferred Resource Deletion and Storage Reconciliation](https://code.oak-tree.tech/oak-tree/medical-imaging/imaging-development-env/-/wikis/dev.orthanc-plugin.deferred-deletion) |
+| Storage reconciliation | Reports objects left in the object store with no record in the index, and removes them when an administrator asks | A `Sonador.DeferredDelete` or `Sonador.Storage` section | [Storage reconciliation](https://code.oak-tree.tech/oak-tree/medical-imaging/imaging-development-env/-/wikis/dev.orthanc-plugin.deferred-deletion#storage-reconciliation) |
+| Browser sessions | Lets Sonador open Orthanc Explorer 2 and the legacy explorer for a signed-in user, with the user's session kept in a cookie | Listing the cookie `sonador-orthanc-session` in the authorization plugin's `TokenCookies` option | [Browser Sessions for the Orthanc Web Applications](https://code.oak-tree.tech/oak-tree/medical-imaging/imaging-development-env/-/wikis/dev.orthanc-plugin.web-session) |
 
-The authorization plugin has to read the cookie:
 
-```json
-"Authorization": {
-    "TokenCookies": ["sonador-orthanc-session"]
-}
-```
 
-A `POST`, `PUT` or `DELETE` whose only credential is the cookie (no `Authorization` or `token` header)
-is refused unless its `Origin`, or without one its `Referer`, is this server: the same scheme, host and
-port, a missing port standing for the scheme's default. Only `http` and `https` origins count.
+## Building the image
+Each Dockerfile builds the Sonador authorization plugin from source in place of the stock
+one, and installs this plugin and the
+[Sonador CLI](https://code.oak-tree.tech/oak-tree/medical-imaging/sonador-cli).
 
-* With `SessionCookie.Origins` set, the server is those origins, and the forwarded and `Host` headers play no part in the check.
-* Otherwise the scheme is the proxy's `X-Forwarded-Proto`, or the scheme Orthanc serves itself
-  (`SslEnabled`); the host and port are the proxy's `X-Forwarded-Host`, or `Host`. A header that
-  lists several values is refused rather than guessed at.
-
-Without `SessionCookie.Origins`, a proxy that terminates TLS must send `X-Forwarded-Proto`, and a proxy
-that forwards `Host` without the port the browser used must send `X-Forwarded-Host` with it, or the
-applications' own changes are refused. The proxy must set these headers itself, overwriting any
-that the client sent, as nginx's `proxy_set_header` does:
-
-```
-proxy_set_header X-Forwarded-Host  $http_host;
-proxy_set_header X-Forwarded-Proto $scheme;
-```
-
-| Setting (`Sonador.SessionCookie`) | Default | Use |
+| File | Base image | Builds |
 | --- | --- | --- |
-| `Secure` | `"auto"` | `true` or `false` forces the `Secure` attribute; `"auto"` sets it when `X-Forwarded-Proto` is `https`, or, without that header, when Orthanc serves HTTPS itself (`SslEnabled`) |
-| `MaxAge` | none | Lifetime of the cookie in seconds; without it the cookie lasts the browser session |
-| `Origins` | none | The server's public origin, or a list of them (`"https://imaging.example"`); when set, the forwarded headers are not used for the origin check |
+| `Dockerfile` | `oaktreetech/orthanc-s3` | The `latest` image, in CI. It reads the commit to build from a secret that GitLab CI supplies |
+| `Dockerfile.local` | `oaktreetech/orthanc-s3` | The same image, with the commit taken from a build argument. Use it outside CI |
+| `Dockerfile.gcp` | `orthancteam/orthanc` | The `gcp` image, with the SDKs for Google, Azure and AWS storage |
 
+To build on your own machine:
 
-### Deferred Resource Deletion
-A delete of a patient, study or series can be deferred: the request records a deletion job, hides the
-resource and answers `202 Accepted`; a worker removes the data in small paced steps afterwards. It is
-off by default. With no `Sonador.DeferredDelete` and no `Sonador.Storage` section nothing of it runs.
-
-**Asking.** `DELETE /patients|studies|series/{id}` with the header `Prefer: respond-async`, or
-`POST /tools/bulk-delete` with `"Asynchronous": true` (optional `"Priority"`). The answer is 202 with
-`Location` and `{"ID": ..., "Path": ...}` (a job, or for a bulk request a submission). A request that
-does not ask runs as before. While a resource has an open job, a synchronous delete, a reconstruct
-and a synchronous bulk delete naming it answer 409 with the reason `open-job`.
-
-A bulk delete, synchronous or deferred, is for a caller who holds the Delete permission (`remove`) on
-this imaging server, or a superuser. The permission is the one Sonador reports for this server; grants
-on single resources are not consulted. For a deferred request the plugin checks it before it accepts
-anything, and refuses with 403 `forbidden-resources`. The synchronous route goes to Orthanc's own bulk
-delete, and is authorized by Sonador's decision for the request (oak-tree/medical-imaging/sonador#87).
-
-A job hides its resource from the three resolvers that read the cache: `ResourceBaseMixin.get_resource()`
-(the cache routes), `DicomResourceMixin.get_resource()` (DICOMweb) and
-`DicomQueryMixin.get_base_resourcelist()` (cache queries). A C-FIND answered from the cache
-(`tasks/find.py`) is not filtered: it lists a resource until its job has removed it from the index.
-
-**Configuration** (`Sonador.DeferredDelete`, defaults shown):
-
-```json
-"DeferredDelete": {
-  "Enable": false, "Worker": "inprocess", "StepBudgetMs": 2000, "ThrottleMs": 1000,
-  "MaxRunningJobs": 1, "MaxOpenJobs": 100, "MaxJobAgeSeconds": 604800, "OwnershipSeconds": 60,
-  "BarrierRefreshSeconds": 10, "BarrierMaxAgeSeconds": 30, "MaxPendingObjects": 1000000,
-  "MaxStepInstances": 50, "PurgeGraceSeconds": 900, "StorageMaxAttempts": 10
-},
-"Storage": { "ThrottleMs": 200, "ReadThrottleMs": 20, "RequestTimeoutSeconds": 30, "SelfCheckSeconds": 300,
-  "ReconcileMinimumAgeSeconds": 86400 }
+```bash
+DOCKER_BUILDKIT=1 docker build -f Dockerfile.local -t orthanc-sonador:local .
 ```
 
-A deferred request is accepted only when every process with a current heartbeat reports its storage
-provider active with the same storage identity, its refusal of ingest active and the `ReadCommitted`
-transaction mode, at least one runs the worker, and the guard is in place; otherwise it answers 503
-with the reason `not-active`. At the limits it answers 503 `admission-limit` with `Retry-After`.
+The build clones the sources from GitLab and ignores the local checkout, so only pushed commits can
+be built. These build arguments select the revision (a branch, tag or commit) and default to
+`master`:
 
-**Storage providers.** The plugin reaches stored objects itself, to confirm that a job's objects are
-gone and to remove what Orthanc left behind. One provider is chosen from the configuration:
-oak-tree/medical-imaging/orthanc-s3 (`S3`), or the Orthanc Team plugins `AwsS3Storage`,
-`AzureBlobStorage` and `GoogleCloudStorage`. Exactly one of these sections has to be present and its
-plugin loaded; the provider is inactive, with its reason, under hybrid mode, with an option it does
-not know, or when its self-check does not find attachments the index holds. The SDKs are installed
-from `requirements-storage-s3.txt` (`Dockerfile`, `Dockerfile.local`) and
-`requirements-storage-cloud.txt` (`Dockerfile.gcp`). Every provider request takes a grant from the
-deployment's pacing rows and is sent once. The age of a grant is measured from just before the
-statement that records it, after the row lock is held; that moment is no later than the grant. The SDK is given a connect timeout and a read timeout of
-half of `RequestTimeoutSeconds` each. These are the HTTP library's limits, not a deadline for the whole
-request: the connect timeout applies to each address that is tried, and the read timeout to each wait
-for data. A request can therefore last longer than `RequestTimeoutSeconds`, for example when the
-store's name resolves to several addresses that do not answer, or when the store keeps sending data
-slowly. A request is reported only once it has ended, and one that ended after
-`RequestTimeoutSeconds` is reported as a timeout. A job is bound to the
-storage identity of the instance that accepted it, and is worked only by instances configured for
-that store.
-
-**Refusal of ingest.** The guard in the database refuses a new patient, study, series or instance, and
-a new DICOM file, under a resource with an open job, for every process. Each process also refuses
-C-STORE for such a resource with status 0xA700.
-
-In this release a REST upload or STOW-RS instance is refused by the guard alone, with these limits:
-
-* The sender is not told why: a REST upload answers 503 and a STOW-RS request reports the instance
-  as failed (400), each with Orthanc's database error.
-* The PostgreSQL index plugin treats the refusal as a transaction it may retry, and runs the upload
-  again up to `MaximumConnectionRetries` times before it answers. Each refused instance therefore
-  takes longer than an accepted one. With the default of 10 retries, on a local stack (Orthanc
-  1.13.0, PostgreSQL index plugin 10.3, PostgreSQL 11.9 on the same host), it took about 6 seconds;
-  the delay grows with the retry setting and the database's latency.
-* The instance is not stored, and the sender is never told it was.
-
-**Routes** (administrators attached to the imaging server). The view also requires a superuser. The
-Sonador web application is accepted once Sonador resolves its verified server credential through the
-introspection endpoint, the companion change of oak-tree/medical-imaging/sonador#87; until then the
-routes refuse it.
-
-| Route | |
+| Build argument | Component |
 | --- | --- |
-| `GET /sonador/deletions`, `GET /sonador/deletions/{id}` | Jobs, with their counts, holds, store and `Waiting` |
-| `POST /sonador/deletions/{id}/cancel`, `/pause`, `/resume` | Cancel (only while `accepted`), pause and resume |
-| `POST /sonador/deletions/{id}/retry` | A failed job, or a conflict with `{"Revision": n, "Resolution": "include" or "leave"}` |
-| `POST /sonador/deletions/{id}/release-hold` | `{"Epoch": "..."}`, after confirming the former worker is gone |
-| `GET /sonador/deletion-submissions/{id}` | A bulk submission and its outcome |
-| `GET /sonador/deletions/guard`, `POST /sonador/deletions/guard/disable` | The guard, whether the deployment is quiescent, and turning the guard off |
-| `GET /sonador/storage` | The storage provider of each live process, and whether they agree |
-| `POST /sonador/storage/reconcile` | Start a reconciliation report (`{"MinimumAgeSeconds": n}`, optional) |
-| `GET /sonador/storage/reconcile/{id}` | A report: state, store, counts and removal outcomes; with `list` (`candidates`, `protected` or `foreign`), `since` and `limit`, one page of a list |
-| `POST /sonador/storage/reconcile/{id}/remove` | Remove the candidates of a complete report: `{"SingleDatabase": true}`, and an optional larger `MinimumAgeSeconds` |
-| `POST /sonador/storage/reconcile/{id}/resume` | Return a stopped report to the state it left |
+| `CI_COMMIT_SHA` | This plugin |
+| `AUTH_COMMIT_SHA` | The Sonador authorization plugin |
+| `CLI_CI_COMMIT_SHA` | The Sonador CLI |
 
-A refusal is a JSON object with `Message` and `Reason`. Besides the reasons named above, the routes
-answer `forbidden` (403, not an administrator), `invalid-body` (400), `invalid-state` (409, an action
-the job's state does not allow), `not-cancellable` and `conflict-changed` (409), `guard-in-use` (409,
-the guard cannot be turned off while it is needed), `unknown-job`, `unknown-hold` and
-`unknown-submission` (404). The configuration routes answer `unknown-key` (404) and `invalid-value`
-(400). The reconciliation routes answer `storage-inactive` (503), `storage-mismatch`, `run-unfinished`,
-`not-complete` and `removal-requested` (409), `statement-required`, `age-too-low`, `invalid-body` and
-`invalid-list` (400), and `unknown-run` (404).
+For example, to build a branch of the plugin:
 
-What the actions authorize:
+```bash
+DOCKER_BUILDKIT=1 docker build -f Dockerfile.local -t orthanc-sonador:my-branch \
+    --build-arg CI_COMMIT_SHA=my-branch .
+```
 
-* **Pause** stops the job from starting new steps. A step that has already been prepared or sent to
-  Orthanc can still complete, and its instances are then removed.
-* **Retry of a conflict** names the conflict's `Revision`; a conflict that has changed since it was
-  read answers 409 with the current one. The resolution applies to every instance the conflict
-  reports:
-  * `include` deletes them as they are stored now, replaced instances and instances found under the
-    resource outside the recorded scope included;
-  * `leave` keeps them, with their stored objects, and the resource stays with them.
-* **Release of a hold** lets the job reach `purged` although the former worker may still send the
-  step the hold names; confirm that process is gone first.
-* **Cancel** is possible only before the first step, and makes the resource visible again.
 
-**Changing the index plugin or the store.** An upgrade of the PostgreSQL index plugin, a restore, or
-DDL on `resources` or `attachedfiles` can remove the guard; do it only when
-`GET /sonador/deletions/guard` reports `Quiescent`. Change the bucket, root path, endpoint, storage
-structure or encryption only when no job is open and no reconciliation report is `running` or
-`removing`: a job is never confirmed against another store, and waits until its own store is
-configured again; a report is stopped with `storage-identity`. To continue it, configure every
-instance for its store again, make sure no other report is `running` or `removing`, and call
-`POST /sonador/storage/reconcile/{id}/resume`. A stopped report does not resume by itself.
 
-### Storage Reconciliation
-An object can be left in the store with no record in the index, when a removal fails or Orthanc stops
-between the index commit and the removal. A reconciliation report finds such objects through the
-storage provider, the same way for every supported storage plugin, and removes them only when an
-administrator asks.
+## Development
+The plugin runs only inside Orthanc, so development happens in the Docker Compose stack that the
+[Sonador Developer Guide](https://code.oak-tree.tech/oak-tree/medical-imaging/imaging-development-env/-/wikis/env-local.setup-guide)
+describes. The stack runs the published image. To run your working copy, enable the volume in
+`compose/pacs-secure.yaml` that mounts a checkout of this repository over
+`/opt/orthanc/orthanc-sonador`, and restart the Orthanc container after each change. The migration
+service still runs the published image, so apply a new revision with `alembic upgrade head` inside
+the Orthanc container.
 
-* **Report.** `POST /sonador/storage/reconcile` lists the store in name order and sorts each object.
-  One whose name stands for an attachment the index holds is counted. One the index does not hold is
-  a *candidate* when it is older than the report's minimum age (`ReconcileMinimumAgeSeconds`, 24 hours
-  by default; a request may ask for more, not less), and *protected* otherwise, because an upload
-  writes its object before the index records it. One whose name does not stand for an attachment is
-  *foreign*, and is never removed. A report removes nothing.
-* **Removal.** Asked for once a report is `complete`, with the statement that the bucket serves one
-  Orthanc database (objects written by another database cannot be told apart from orphans). It takes
-  no object names: it acts on the report's candidates. The first request decides; the same request
-  again changes nothing, and one with another minimum age is refused with the recorded request. Just
-  before each object is removed it is checked again: an object that is gone is `absent`, and one the
-  index holds again, or whose modification time, as the store reports it at that check, is younger
-  than the minimum age (it was written again after the report), is `skipped`. A removal that fails is `failed`, with its error, and a later report
-  lists the object again. `finished` means every candidate has an outcome, not that every one was
-  removed: read the counts.
-* **One report at a time.** A second report is refused while one is `running` or `removing`. A report
-  is bound to the store of the instance that starts it, and starting or removing needs every instance
-  to agree on that store. It is worked by the instances that run the worker
-  (`Sonador.DeferredDelete.Worker`), whether or not deletion jobs are enabled; when no live worker is
-  configured for its store it stops with `storage-identity`; after three failed batches in a row it
-  stops with the error. A stopped report continues only through `POST .../resume`, once its store is
-  configured again and no other report is unfinished. A report that is still `running` or
-  `removing` needs no request: when the instance working on it stops, or its storage provider stops
-  being active, another instance configured for the store takes it over after `OwnershipSeconds`.
-* **Limits.** Objects orphaned before this capability was deployed cannot be told apart from later
-  ones. An object written again under its name between the final check and its removal request, one
-  batch, is not protected, nor is an upload whose object is older than the minimum age and not yet
-  recorded in the index. Where the store keeps deleted data (versioning, soft delete), a removed object
-  has no live copy but may still be retained by the bucket's policy; the report shows the retention
-  state.
+### Dependencies
+`requirements.txt` lists the plugin's Python dependencies. The
+[Sonador IO](https://code.oak-tree.tech/oak-tree/medical-imaging/sonador-client) client and
+`sonador-orthanc-common` come from the
+[Sonador package repository](https://code.oak-tree.tech/oak-tree/medical-imaging/imaging-development-env/-/wikis/deployment.package-repository).
+The image installs everything in `requirements.txt`, together with the storage SDKs in `requirements-storage-s3.txt` or
+`requirements-storage-cloud.txt`.
 
+To work against an unreleased revision of Sonador IO, clone its repository into a folder named
+`sonador` at the root of this repository. Python imports it ahead of the installed package, and git ignores it.
+
+### Tests
+Run each suite as its own `pytest` command, because they set up imports differently.
+
+| Suite | Covers | Needs |
+| --- | --- | --- |
+| `tests/` | The Kafka producer (its configuration, and how it queues and retains messages) and browser sessions (the launch and logout routes, the cookie and the origin check) | `pytest` only. The Orthanc SDK and the Sonador libraries are stubbed |
+| `tests_runtime/` | Views, database models, deferred deletion and the storage providers, with their real dependencies | The plugin's runtime, so run it inside the plugin container |
+
+```bash
+# tests/ (the suite that CI runs)
+pip install -r requirements-dev.txt
+python -m pytest
+
+# tests_runtime/, inside the plugin container
+python3 -m pytest tests_runtime
+```
+
+Tests that need PostgreSQL or a storage emulator are skipped unless environment variables name the
+services. Each test module's docstring lists its variables.
+
+> **WARNING:** `SONADOR_TEST_DATABASE_URL` must name a scratch database. The tests drop and re-create
+> the plugin's tables and the schemas named `sonador_test_*` in it.
+
+### Repository layout
+| Path | Contents |
+| --- | --- |
+| `sonador-plugin.py` | The entry point that Orthanc loads. It reads the configuration and registers every subsystem |
+| `sonador_orthanc/` | The plugin package: views, database models, the cache, Kafka export, deferred deletion and storage |
+| `lua/` | The Lua script that forwards Orthanc's patient, study and series update events to the plugin |
+| `alembic/` | The database migrations |
+| `maintenance/` | A status check that a deployment can use as a liveness probe |
+
+
+
+## License
+The Sonador Orthanc Plugin is released under the GNU Affero General Public License, version 3. See
+[LICENSE](LICENSE).
