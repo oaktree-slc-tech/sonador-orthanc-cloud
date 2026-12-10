@@ -135,6 +135,10 @@ class ResourceBaseMixin(object):
 		'''
 		ruid = ruid or self.get_resource_uid(*args, **kwargs)
 		r = session.query(self.resource_model).filter_by(resourcetype=self.resource_code, publicid=ruid).first()
+		if r is not None:
+			from ...deferred.hiding import hidden
+			if hidden(session, ruid):
+				r = None
 		if not r:
 			raise ResourceDoesNotExist(
 				'Unable to retrieve retrieve resource model instance, uid=%s does not exist' % ruid,
@@ -742,6 +746,16 @@ class CacheReconstructResourceView(ResourceUidMixin, CacheBaseView):
 		try:
 			# Ensure that the resource exists before reconstructing
 			with self.sessionmaker() as session:
+
+				# A resource with an open deletion job is not reconstructed (409, naming the job)
+				from ...deferred.hiding import configured
+				if configured():
+					from ...deferred.jobs import excluded_job, job_path, REASON_OPEN_JOB
+					job = excluded_job(session, self.get_resource_uid(*args, **kwargs))
+					if job is not None:
+						return self.send_response(json.dumps({'Message': 'The resource is being removed by deletion job %s' % job.id,
+							'Reason': REASON_OPEN_JOB, 'ID': job.id, 'Path': job_path(job.id)}), status_code=409)
+
 				r = self.get_resource(session, *args, **kwargs)
 				response['ID'] = r.publicid
 

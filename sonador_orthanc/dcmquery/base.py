@@ -79,9 +79,10 @@ class DicomQueryMixin(ABC):
 
 	def apply_session_options(self, session, basequery, *args, **kwargs):
 		'''	Apply options to the base query. Provides a hook to load related data or apply modify
-			special database options.
+			special database options. Resources hidden by an open deletion job are left out.
 		'''
-		return basequery
+		from ..deferred.hiding import filter_visible
+		return filter_visible(basequery, self.resource_model)
 
 	def dcmquery2psqlregex(self, dcmquery_val, *args, **kwargs):
 		'''	Translate the DICOM query value to a PSQL compatible query value

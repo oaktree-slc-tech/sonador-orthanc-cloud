@@ -87,6 +87,14 @@ AUTH_POLICY_TYPE_SUPPORTED = (AUTH_POLICY_TYPE_USER, AUTH_POLICY_TYPE_GROUP)
 
 # Kafka Settings and Default Values
 KAFKA_TIMEOUT_DEFAULT = 0
+# Browser session for the Orthanc web applications. The cookie name is shared with Sonador, which
+# reads a token forwarded under it as a session token.
+SONADOR_SESSION_COOKIE = 'sonador-orthanc-session'
+SONADOR_CONF_SESSION_COOKIE = 'SessionCookie'
+SONADOR_CONF_SESSION_COOKIE_SECURE = 'Secure'
+SONADOR_CONF_SESSION_COOKIE_MAX_AGE = 'MaxAge'
+SONADOR_CONF_SESSION_COOKIE_ORIGINS = 'Origins'
+
 SONADOR_CONF_KAFKA = 'Kafka'
 SONADOR_CONF_KAFKA_SERVERS = 'servers'
 SONADOR_CONF_KAFKA_TOPIC = 'topic'

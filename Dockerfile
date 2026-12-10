@@ -1,13 +1,13 @@
 # syntax = docker/dockerfile:experimental
 
 
-FROM orthancteam/orthanc:26.8.2-full as build
+FROM orthancteam/orthanc:26.11.1-full as build
 ARG AUTH_COMMIT_SHA
 
 # Install Dependencies
 #  - git: clones the plugin sources
 #  - mercurial: kept as a fallback framework source. Since the plugin pins itself to
-#    0.12.0-sonador, its CMake takes the release path and fetches an MD5-verified
+#    0.12.1-sonador, its CMake takes the release path and fetches an MD5-verified
 #    Orthanc 1.13.0 tarball over HTTPS rather than cloning "mainline" over "hg";
 #    passing -DORTHANC_FRAMEWORK_SOURCE=hg still works for debugging a build.
 #  - libarchive-tools: supplies bsdtar. TAR_EXECUTABLE redirects the framework's
@@ -39,9 +39,36 @@ RUN cd /tmp/orthanc \
   && cp libOrthancAuthorization.* /usr/share/orthanc/plugins/
 
 
+# Sonador CLI, installed into its own virtual environment for the server status probe
+# (maintenance/orthanc-server-status.py). The CLI's packages (the Sonador IO client, pydicom,
+# highdicom and so on) follow its own requirements and stay apart from the plugin's, which
+# are installed into the system Python. The stage starts from the final stage's base image,
+# so the environment is built for the Python it runs on. This stage installs the CLI's build
+# tools (build-essential, python3-dev, python3-venv). The final stage installs build-essential
+# on its own, because plugin packages such as pillow-jpls are built from source there.
+# pyjpegls (needed by highdicom) has no wheel for this Python and is built from source.
+#
+# CLI_CI_COMMIT_SHA: the branch, tag or commit of sonador-cli to install (default master).
+FROM oaktreetech/orthanc-s3:latest as cli
+ARG CLI_CI_COMMIT_SHA
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    git ca-certificates build-essential python3-dev python3-venv
+
+RUN export CLI_CI_COMMIT_SHA=${CLI_CI_COMMIT_SHA:-master} \
+  && echo "Checkout Sonador CLI $CLI_CI_COMMIT_SHA" \
+  && git clone https://code.oak-tree.tech/oak-tree/medical-imaging/sonador-cli.git /opt/sonador-cli \
+  && cd /opt/sonador-cli && git checkout $CLI_CI_COMMIT_SHA \
+  && git submodule update --init --recursive \
+  && python3 -m venv /opt/sonador-cli/.venv \
+  && /opt/sonador-cli/.venv/bin/pip install --no-cache-dir --timeout 30 -r requirements.txt \
+  && printf '#!/bin/sh\nexec /opt/sonador-cli/.venv/bin/python /opt/sonador-cli/sonador-cli.py "$@"\n' \
+    > /usr/local/bin/sonador-cli \
+  && chmod 755 /usr/local/bin/sonador-cli
+
+
 FROM oaktreetech/orthanc-s3:latest
 ARG CI_COMMIT_SHA
-ARG CLI_CI_COMMIT_SHA
 
 # Replace container authorization plugin with Sonador project authorization plugin.
 # The stock plugin ships in the (non-scanned) staging dir; the active scan dir is
@@ -95,13 +122,8 @@ RUN --mount=type=secret,id=auto-devops-build-secrets . /run/secrets/auto-devops-
   && git clone https://code.oak-tree.tech/oak-tree/medical-imaging/orthanc-sonador.git \
   && cd orthanc-sonador && git checkout $CI_COMMIT_SHA \
   && git submodule update --init --recursive --remote \
-  && pip3 install --timeout 30 -r requirements.txt --break-system-packages
+  && pip3 install --timeout 30 -r requirements.txt -r requirements-storage-s3.txt --break-system-packages
 
-# Install Sonador CLI Client
-RUN cd /opt/ \
-  && export CLI_CI_COMMIT_SHA=${CLI_CI_COMMIT_SHA:-master} \
-  && echo "Checkout Sonador CLI $CLI_CI_COMMIT_SHA" \
-  && git clone https://code.oak-tree.tech/oak-tree/medical-imaging/sonador-cli.git \
-  && cd sonador-cli && git checkout $CLI_CI_COMMIT_SHA \
-  && git submodule update --init --recursive --remote \
-  && pip install --timeout 30 -r requirements.txt --break-system-packages
+# Sonador CLI and its virtual environment, from the cli stage
+COPY --from=cli /opt/sonador-cli /opt/sonador-cli
+COPY --from=cli /usr/local/bin/sonador-cli /usr/local/bin/sonador-cli

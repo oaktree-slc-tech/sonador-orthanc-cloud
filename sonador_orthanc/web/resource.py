@@ -161,7 +161,26 @@ class SonadorResourceBaseView(SonadorResourceMixin, OrthancBaseView):
 			emsg_500='Unable to retrieve resource uid=%s. Error:\n%s', **kwargs)
 
 	def delete(self, output, uri, request, *args, **kwargs):
-		'''	Delete resource instance	
+		'''	Delete resource instance. Where deferred deletion is enabled, a request with
+			`Prefer: respond-async` is accepted as a deletion job and answers 202. A synchronous request
+			for a resource with an open job answers 409.
 		'''
+		from ..deferred import runtime as deferred_runtime
+		rt = deferred_runtime.CURRENT
+		if rt is not None:
+			from ..deferred import jobs as deferred_jobs
+			from ..deferred.web import prefers_respond_async, accept_deferred, answer_refusal, open_job_refusal
+			uid = self.get_resource_uid(*args, **kwargs)
+			if rt.settings.Enable and prefers_respond_async(self.request_headers):
+				with self.sessionmaker() as session:
+					h, existing = deferred_jobs.resolve(session, uid)
+				if existing is None and (h is None or h.level != self.resource_cachemodel.code):
+					return answer_refusal(self, deferred_jobs.Refusal(404, deferred_jobs.REASON_UNKNOWN, 'Unknown resources', Resources=[uid]))
+				return accept_deferred(self, request, [uid], header_form=True)
+			with self.sessionmaker() as session:
+				job = deferred_jobs.excluded_job(session, uid)
+			if job is not None:
+				return answer_refusal(self, open_job_refusal(job))
+
 		return self._execute_resource_request(self.delete_resource, output, uri, request, *args, 
 			emsg_500='Unable to delete resource uid=%s due to a server error. Error:\n%s', **kwargs)

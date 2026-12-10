@@ -9,6 +9,9 @@ from sonador.apisettings.base import IMAGING_SERVER_GROUP_UID_REGEX
 from sonador.servers.auth import SonadorUser, SonadorGroupCollection, ACL_PERM_QUERY
 from sonador.errors import soandor_clientexception_server_errors
 
+from ..apisettings import SONADOR_SESSION_COOKIE
+from .session import lookup_cookie
+
 logger = logging.getLogger(__name__)
 
 
@@ -21,32 +24,30 @@ class UserContextMixin:
 		@property groups (SonadorGroupCollection): groups to which the user belongs.
 	'''
 	def get_user_creds(self, request, *args, **kwargs):
-		'''	Retrieve user credential from authorization header: should have two components.
-			* Example 1: 'api-token <token-value>'
-			* Example 2: 'Bearer <token-value>'
+		'''	Retrieve user credential from the request, as a (type, value) pair. In order:
+			* the authorization header: 'api-token <token-value>' or 'Bearer <token-value>'
+			* a token in the query string, then in a "token" header
+			* the session cookie set by the launch route (`web.session`)
 		'''
-		# Parse credentials from request headers
-		if request.get('headers', {}).get('authorization', ''):
-			creds = request.get('headers', {}).get('authorization', '').split(' ')
-		
-		# Parse credential from query string or as a token in the headers
-		elif request.get('get', {}).get('token') \
-			or request.get('headers', {}).get('token'):
+		headers = request.get('headers', {}) or {}
 
-			# Retrieve token from the URL first and then from an embedded header
-			_get = request.get('get', {}) or request.get('headers', {})
-			_token = _get.get('token')
+		# Parse credentials from request headers
+		if headers.get('authorization', ''):
+			creds = headers.get('authorization', '').split(' ')
+
+		else:
+			_token = (request.get('get', {}) or {}).get('token') or headers.get('token') \
+				or lookup_cookie(headers.get('cookie'), SONADOR_SESSION_COOKIE)
+			if not _token:
+				raise ConfigurationError('Unable to retrive credentials from request')
 
 			# Determine type of token
 			if _token.startswith('h:'):
 				_type = capi.AUTH_TOKEN_BEARER
 			else:
 				_type = capi.AUTH_API_ACCESS_TOKEN
-			
-			creds = (_type, _get.get('token'))
 
-		else:
-			raise ConfigurationError('Unable to retrive credentials from request')
+			creds = (_type, _token)
 		
 		if len(creds) != 2:
 			raise ValueError('Unable to retrieve user context, invalid credentials "%s"' % creds)
